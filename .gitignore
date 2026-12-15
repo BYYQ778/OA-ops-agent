@@ -5,6 +5,9 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+/dist-*/
+/build-*/
+/pytest-of-*/
 *.spec
 
 # 虚拟环境
@@ -15,10 +18,14 @@ venv/
 
 # 敏感配置
 .env
+.env.*
+!.env.example
 *.pem
 *.key
 
 # 数据目录
+/data-local/
+/data/_diag*.png
 data/chroma_db/
 data/inspection_logs/*.log
 data/oa_ops.db

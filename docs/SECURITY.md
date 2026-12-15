@@ -1,4 +1,6 @@
-# 安全设计（docs/SECURITY.md）
+# 安全设计与历史验证
+
+当前部署以 [安全边界与操作授权](../SECURITY.md) 和 [接口表](../API.md) 为准。附录记录旧版本的验证结果。
 
 > 原则：**本地优先、默认安全、说到做到**——安全约束尽量落成代码门禁（启动拒绝、模型层校验），而不是文档承诺。
 > 本文概述当前实现；完整实测记录见 [reports/week5-security-observability-report.md](reports/week5-security-observability-report.md)。
@@ -27,10 +29,12 @@
 | viewer 可用（只读 + 查询类 POST） | `/api/log/*`、`/api/net/*`、`/api/ssl/*`、`/api/sec/*`、`/api/db/*`、`/api/kg/*` 查询、知识库问答系列、`/api/v1/rag/query`、`/api/v1/incidents/analyze` |
 | admin（写操作） | 巡检运行/调度（`/api/inspect/*`）、`/api/config/save`、知识库导入/删除/清空、会话删除/重命名等 |
 
+viewer 访问网络、数据库和证书诊断还须配置 `security.viewer_targets`。删除单份文档、清空整库分别按 L2、L3 校验预览令牌。只读配置部署拒绝 Web 保存模型设置。个人会话与报告按用户名隔离，监控和知识库仍为实例共享。
+
 ## 四、回环旁路（桌面兼容）
 
-- 默认 `auth.bypass_loopback: true`：本机回环访问免登录，保证桌面版 / 绿色版双击即用。
-- 远端客户端**一律要求登录**；共享工作站可关闭旁路。
+- 默认 `auth.bypass_loopback: true`：仅在来源与 Host 满足回环检查且无会话令牌时生效。有令牌时按会话鉴权，过期令牌不回退到管理员。
+- 受保护接口要求远端登录。共享工作站与代理部署应关闭回环直通。
 - 复现「严格模式」（让 localhost 也走完整认证）：设置 `OA_AUTH_BYPASS_LOOPBACK=0`。
 
 ## 五、启动安全门禁（代码级）
@@ -41,16 +45,16 @@
 
 ## 六、密钥与敏感信息
 
-- 密钥**只允许**放在 `.env`（已 gitignore）；`config.yaml` 只能用 `${VAR:}` 占位符引用，仓库内不含明文密钥。
+- 密钥使用部署环境注入或受保护的 `.env` 文件；`config.yaml` 只能用 `${VAR:}` 占位符引用，仓库内不含明文密钥。
 - `.env.example` 全部为占位符（历史版本曾存在的明文默认密码已清除）。
 - 日志脱敏过滤器：环境变量中 `*PASSWORD*` / `*API_KEY*` / `*TOKEN*` 的值出现在日志时替换为 `***`。
-- 密码不进入日志、Prompt、历史记录与异常响应；数据库连接密码按需使用强类型对象。
+- 尽量过滤日志和模型上下文中的敏感字段。任意业务文本可能含未识别的凭据，上传前仍需审查。
 
 ## 七、注入与破坏面防护
 
 | 面 | 措施 |
 |---|---|
-| 提示词注入 | `utils/prompt_safety`（第 1 周加入）+ 工具白名单 / 参数校验 / 输出验证；恶意文档无法触发工具执行 |
+| 提示词注入 | `utils/prompt_safety`（第 1 周加入）+ 工具白名单 / 参数校验 / 输出验证；日志和文档作为低信任数据，禁止模型直接选择任意 Shell 命令或路径 |
 | 命令注入 | 本地执行参数化（`shell=False`，数据库/网络/巡检执行器全覆盖）；SSH/巡检命令白名单 |
 | 路径穿越 | 上传 / 文档访问路径规范化校验，限制在 data 目录内 |
 | 网络探测 SSRF 边界 | 按工具定位允许内网/回环探测；云元数据（169.254.169.254 等）与链路本地地址硬阻断；HTTP 检查重定向逐跳校验（≤3 跳）、TLS 证书默认校验（`network_diag.tls_verify`，自签场景可显式关闭并告警） |
@@ -66,16 +70,16 @@
 
 - **公网 / 局域网部署检查清单**：
   1. `OA_AUTH_PASSWORD` 设置强密码（或 `auth.users` + 哈希）；2. HTTPS 反代 + `auth.cookie_secure: true`；
-  3. 视需要关闭回环旁路（`auth.bypass_loopback: false`）；4. 防火墙只放行必要端口；5. 定期备份 `data/`。
+  3. 共享部署关闭回环旁路（`auth.bypass_loopback: false`）；4. 防火墙只放行必要端口；5. 定期备份 `data/`。
 - `/docs`、`/openapi.json` 默认公开（便于集成与演示）；公网部署如需收回，从豁免表移除即可（一行改动）。
 
 ## 十、残余风险与路线（诚实声明）
 
 1. OTLP / Langfuse 真实导出链路未实测（console exporter 已实测；安装 `opentelemetry-exporter-otlp-proto-http` 后可端到端验证）；
 2. `/docs` 系列默认公开（见上节）；
-3. HTTPS 需自行配置反代（项目只提供 `cookie_secure` 开关）；
+3. HTTPS 需自行配置反代、`auth.cookie_secure` 和 `OA_PUBLIC_ORIGIN`；
 4. 认证体系为轻量自研实现（Session+RBAC），面向内网工具场景；面向大规模多租户场景应改用成熟网关/IdP。
-5. 数据库 CLI 客户端（mysql/sqlcmd/sqlplus/redis-cli）密码会出现在本机进程命令行（进程列表可见）；彻底规避需更换原生驱动（v3.1+ 候选）。
+5. 数据库 CLI 的口令通过子进程环境或标准输入传递。受信任的本机进程、调试器与文件权限仍是安全边界。
 6. HTTP 健康检查为「先解析后请求」，存在 DNS 重绑定类 TOCTOU 的理论窗口；内网工具场景接受该风险，公网部署建议经反向代理隔离。
 
 ## 附：验证证据摘要（2026-09-18 实测）

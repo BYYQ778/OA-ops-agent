@@ -1,4 +1,6 @@
-# API 文档（docs/API.md）
+# 接口用法与历史样例
+
+完整的现行路由、字段限制、鉴权和审批协议见 [接口手册](../API.md)。下方历史样例只用于解释数据结构。
 
 > 本文件为端点总览与核心示例；**交互式文档（Swagger UI）** 启动服务后访问 `http://127.0.0.1:7860/docs`。
 > 示例数据来自 2026-09-19 本机构建实测（空知识库环境；真实知识库部署中 `citations` 会包含引用条目）。
@@ -8,8 +10,8 @@
 | 项 | 说明 |
 |---|---|
 | Base URL | `http://127.0.0.1:7860` |
-| 认证 | 本机回环免登录；远端客户端需先 `POST /api/auth/login`（cookie `oa_session`）。详见 [SECURITY.md](SECURITY.md) |
-| 内容类型 | JSON；SSE 流式端点 `text/event-stream`；`/api/v1/metrics` 为 Prometheus 文本 |
+| 认证 | 本机直通取决于部署配置，远端客户端需先 `POST /api/auth/login`（cookie `oa_session`）。详见 [SECURITY.md](SECURITY.md) |
+| 内容类型 | v1 业务请求使用 JSON，其他业务操作多为表单或 multipart。SSE 流式端点 `text/event-stream`；`/api/v1/metrics` 为 Prometheus 文本 |
 | 错误格式 | `{"detail": "..."}` —— 401 未登录 / 403 无权限 / 404 不存在 / 429 登录限速 |
 | 接口分层 | `/api/v1/*`：平台化接口（推荐集成）；`/api/*`：界面接口（兼容保留，契约稳定） |
 | 只读保证 | 诊断类接口**不执行任何修复动作**；证据不足时明确回答「不确定」，不编造根因 |
@@ -76,7 +78,7 @@
 **行为要点**
 
 - `read_only` 恒为 `true`；
-- 诊断报告强制落地 SQLite，可用 `GET /api/v1/incidents/{id}` 回取；
+- 诊断报告强制落地 SQLite，可用 `GET /api/v1/incidents/{incident_id}` 回取；
 - 首次调用会触发知识库引擎懒加载（数秒）；就绪后单次诊断毫秒级（评测均值 198ms）。
 
 ### 2) GET /api/v1/incidents · GET /api/v1/incidents/{incident_id}
@@ -93,7 +95,7 @@
 ]}
 ```
 
-`GET /api/v1/incidents/{id}` 返回单条完整记录（含 report / events JSON）；不存在 → 404。
+`GET /api/v1/incidents/{incident_id}` 返回单条完整记录（含 report / events JSON）；不存在 → 404。
 
 ### 3) POST /api/v1/rag/query —— 结构化检索（不调用 LLM）
 
@@ -134,7 +136,7 @@ oa_http_requests_total{method="GET",route="/api/health",status="200"} 12
 ```
 
 覆盖：HTTP 请求计数/时长直方图（`oa_http_request_duration_seconds`）、诊断与检索计数、
-`oa_build_info`、进程启动时间等（实测 58 行）。旧 `/metrics` 契约行保留兼容。
+`oa_build_info`、进程启动时间等（实测 58 行）。指标统一读取 `/api/v1/metrics`。
 
 ## 三、认证接口
 
@@ -144,7 +146,7 @@ oa_http_requests_total{method="GET",route="/api/health",status="200"} 12
 | `POST /api/auth/logout` | 注销当前会话 |
 | `GET /api/auth/session` | 会话自述：`{"authenticated": true, "mode": "loopback", "username": "", "role": "admin"}`（本机）；远端未登录为 `authenticated:false` |
 
-## 四、界面接口总表（`/api/*`，共 63 个 API 端点 + 2 个页面路由）
+## 四、界面接口总表（`/api/*`，共 66 个 API 操作 + 2 个页面路由）
 
 **知识库（/api/kb，16）**：
 
@@ -153,9 +155,9 @@ oa_http_requests_total{method="GET",route="/api/health",status="200"} 12
 | `POST /api/kb/import` | 导入文档（多格式/OCR） | `POST /api/kb/ask` | 单题问答 |
 | `POST /api/kb/chat` | 多轮对话 | `POST /api/kb/chat/stream` | 流式对话（SSE） |
 | `GET /api/kb/chat/history` | 对话历史 | `POST /api/kb/chat/clear` | 清空对话 |
-| `POST /api/kb/batch-ask` | 批量问答（≤20 并行） | `GET /api/kb/list` | 文档列表 |
-| `GET /api/kb/document/{name}` | 文档详情 | `POST /api/kb/delete` | 删除文档 |
-| `POST /api/kb/clear` | 清空知识库 | `GET /api/kb/stats` | 统计 |
+| `POST /api/kb/batch-ask` | 批量问答（最多 20 题，每批最多 5 路并发） | `GET /api/kb/list` | 文档列表 |
+| `GET /api/kb/document/{doc_name}` | 文档详情 | `POST /api/kb/delete` | 删除文档，需预览与确认 |
+| `POST /api/kb/clear` | 清空知识库，需预览与确认 | `GET /api/kb/stats` | 统计 |
 | `POST /api/kb/conversation` | 新建会话 | `GET /api/kb/conversations` | 会话列表 |
 | `POST /api/kb/conversation/rename` | 会话改名 | `POST /api/kb/conversation/delete` | 删除会话 |
 
@@ -167,7 +169,7 @@ oa_http_requests_total{method="GET",route="/api/health",status="200"} 12
 **SSL（/api/ssl，2）**：`POST check` · `POST batch`
 **安全基线（/api/sec，6）**：`POST all` · `ports` · `ssh` · `firewall` · `cron` · `login`
 **知识图谱（/api/kg，4）**：`POST search` · `explore` · `path` · `GET stats`
-**系统（/api，4）**：`GET /api/health`（含 `kb_state` 就绪状态机） · `GET /api/dev/version` · `POST /api/config/save` · `GET /api/commands`
+**系统和操作（7）** 包括 `GET /api/health`、`GET /api/ready`、`GET /api/dev/version`、`GET /api/config/model`、`POST /api/config/save`、`GET /api/commands`、`POST /api/operations/preview`。
 **认证（/api/auth，3）**：见上表 · **v1（/api/v1，6）**：见第二节
 
 ## 五、SSE 流式端点
@@ -184,5 +186,8 @@ oa_http_requests_total{method="GET",route="/api/health",status="200"} 12
 | 401 | 远端未登录（豁免表外的一切路由） |
 | 403 | 已登录但角色不足（如 viewer 执行巡检调度/知识库导入等写操作） |
 | 404 | 资源不存在（如诊断记录） |
-| 429 | 登录限速（滑动窗口，超限拒绝一段时间） |
+| 409 | 重复巡检、同一对话并发、缺少有效批次或审批无效 |
+| 413 / 422 | 请求过大或参数不合规 |
+| 502 / 504 | 工具无效响应、失败或超时 |
+| 429 | 批量任务超限或登录限速（滑动窗口，超限拒绝一段时间） |
 | 503/降级 | 知识库未就绪时相关接口返回 `available:false` 或明确错误说明，不静默失败 |

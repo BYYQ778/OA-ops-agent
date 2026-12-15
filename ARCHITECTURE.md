@@ -8,41 +8,100 @@
 | 形态 | 入口 | 说明 |
 |---|---|---|
 | 源码 Web | `python main.py` | FastAPI + 浏览器访问 `:7860` |
-| 桌面版 | `desktop_app.py` | PyWebView 原生窗口；**GUI 主进程 + 后端子进程（`--backend`）双进程隔离** |
-| 绿色版 | `OA运维Agent.exe` | PyInstaller 冻结壳 + 外置 `app/` 业务代码（更新免重打包） |
+| 桌面版 | `desktop_app.py` | Tk 管理本地服务，工作台使用默认浏览器或 OA 专用 Edge。可选 PyWebView 兼容模式 |
+| 绿色版 | `OA运维Agent.exe` | PyInstaller 冻结入口及依赖，优先读取外置 `app/` 业务代码。更新后重新构建并核对一致性 |
 
-**为什么桌面版是双进程**：WebView2 与 torch/onnxruntime 在同一进程加载会触发原生崩溃（0xc0000409）。把后端拆到独立子进程后问题消失：主进程只负责窗口，后端可独立重启，崩溃互不拖累。
+桌面主进程处理窗口、单实例锁和启动状态，后端子进程加载模型并提供回环 HTTP 服务。这样可以将界面与模型原生库分开加载。源码启动可用 `--project-backend` 让系统 Python 管理窗口、项目 `env_new` 执行后端。绿色版用同一 EXE 加 `--backend` 派生后端。
 
 ```mermaid
 flowchart LR
     subgraph GUI["桌面壳主进程 desktop_app.py"]
-        W["PyWebView 窗口<br/>启动画面 → 主界面"]
+        W["Tk 本地服务管理窗口"]
     end
     subgraph BE["后端子进程 python --backend"]
         U["Uvicorn + FastAPI :7860"]
         K["KB 预热线程"]
     end
-    W -->|"轮询 /api/health<br/>就绪后进入"| U
+    W -->|"轮询 /api/health"| U
+    W -->|"提交工作台网址"| B["默认浏览器或 OA 专用 Edge"]
+    B -->|"HTTP 请求"| U
+    U -->|"SSE 推送"| B
     U --- K
 ```
+
+Windows 按当前登录会话和端口限制管理窗口数量。已存在的健康服务可复用。关闭管理窗口时，只有本次启动的后端会收到父管道关闭信号。管理窗口等待后端退出并核对端口释放。关闭网页不会触发此流程。
+
+启动器会等待 `kb_state` 离开 `loading`，允许 `ready` 和 `unavailable` 进入工作台。浏览器启动请求、页面渲染、实时连接和知识库可用性分别核验。详见[桌面验收步骤](DEPLOYMENT.md#windows-desktop)。
 
 ## 2. 分层总览
 
 ```mermaid
 flowchart TB
-    F["前端 ui/templates/index.html<br/>纯 HTML/CSS/JS + SSE（无框架）"]
-    A["API 层 ui/server.py + ui/routers/<br/>system · kb · inspections · incidents ...（63 个端点）"]
+    F["前端 ui/templates/index.html<br/>workspace.js + dashboard.js + SSE"]
+    A["API 层 ui/server.py + ui/routers/<br/>system · auth · incidents · operations 与兼容接口"]
     G["Agent 层 agents/<br/>巡检 · 日志规则 · 知识库问答(RAG2.0) · 根因诊断 · SSL/网络/DB/安全基线 · AI 报告"]
     X["基础设施 utils/<br/>config · database · retrieval · bm25 · chunking · metrics · tracing · scheduler"]
     S["存储 data/<br/>SQLite · Chroma · 知识图谱 JSONL · uploads/"]
     M["模型层<br/>Ollama/DeepSeek(LLM) · sentence-transformers(嵌入) · CnOCR(OCR)"]
-    F --> A
-    A --> G
+    F --> Gate["请求 ID、指标、来源、身份与角色"]
+    Gate --> A
+    A --> Policy["目标范围、审批、任务互斥与只读工具注册"]
+    Policy --> G
+    A -->|普通读取| X
     G --> X
     X --> S
     G --> M
     X --> M
 ```
+
+### Agent 执行流程
+
+```mermaid
+flowchart TD
+    U["用户请求"] --> R{"入口与任务类型"}
+    R -->|固定巡检或诊断| V["身份、目标、参数与并发检查"]
+    V --> T["执行固定采集器或注册的诊断工具"]
+    T --> O{"收到可用证据？"}
+    O -->|否| F["错误、未确认或建议复查"]
+    O -->|是| S["结构化结果与证据，必要时生成说明"]
+    R -->|知识问答| H["读取本会话近期历史并检索"]
+    H --> C{"达到证据门槛？"}
+    C -->|否| F
+    C -->|是| D{"需要图谱且图谱可用？"}
+    D -->|否| A["依据资料回答，附引用"]
+    D -->|是| P["规划受限动作并观察新证据"]
+    P --> B{"重复动作或达到步数限制？"}
+    B -->|否且需继续| P
+    B -->|结束| A
+    R -->|知识库删除或清空| Q["管理员预览与单次确认"]
+    Q --> W["校验账号、会话、目标与时效后执行"]
+    A --> M["完整问答成对写入 SQLite"]
+```
+
+工具执行的授权由应用负责。`utils/execution.py` 为 18 种只读工具核对注册名，限制并发并记录耗时。调用端使用固定对象，LangChain 校验工具入参。外层等待超时不等于底层工作终止，槽位在底层调用结束后才归还。模型无法直接接收任意终端指令并执行。
+
+### 核心数据流
+
+```mermaid
+flowchart LR
+    Local["本机 Windows / Linux"] --> I["巡检结果与状态分级"]
+    SSH["已配置的 SSH 主机"] --> I
+    I --> B["整批事务保存，附批次 ID 与来源"]
+    B -->|保存成功| DB[("SQLite")]
+    B -->|未保存| Err["503，阻止本进程引用旧批次"]
+    B -->|成功后| Dash["最新快照与 720 点趋势"]
+    Dash --> SSE["每订阅者有界队列 → SSE 或轮询"]
+    DB -->|最近真实批次| RCA["规则诊断、证据关联和可信度"]
+    Logs["用户提交的日志与告警"] --> RCA
+    Files["经大小与格式校验的上传"] --> Parser["单请求临时目录与解析器"]
+    Parser --> KB[("Chroma、BM25 与图谱")]
+    KB -->|检索佐证| RCA
+    KB -->|引用片段| QA["带上下文限制的回答"]
+    RCA -->|按身份写入诊断报告| DB
+    QA -->|按身份写入完整问答| DB
+```
+
+主程序只需一个进程。`ui/server.py` 保留原接口和组装职责，`ui/routers/` 承担系统、登录和诊断接口，`ui/operations.py` 管理操作授权、会话命名空间和预览。调度、审批、会话占用、实时趋势和指标使用进程内状态。重启后这些状态重建，SQLite 与知识数据保留。未引入微服务、外部队列或额外前端框架。
 
 ## 3. RAG 2.0 检索链（第 2~3 周）
 
@@ -62,7 +121,7 @@ flowchart LR
 
 - 阈值由 128 条评测集网格校准、holdout 冻结（`config.yaml → knowledge_base.retrieval.thresholds`）；改动阈值前必须复跑评测。
 - 两种预设：`lite`（默认，随绿色版分发）/ `quality`（BGE-M3 + Reranker，模型单独下载）。
-- Agentic RAG：LangGraph ReAct 多步（检索 → 回答），最大步数可配置；回答级拒答契约兜底。
+- Agent 问答先用检索结果判断是否具备回答条件。无图谱时可直接回答。进入 LangGraph 后，规划步数限制为 1 至 8，流式调用递归上限为 22。对话、检索和图谱分别限制为 4000、12000、3000 个字符。这些字符数不能换算成已计费 Token。
 
 ## 4. 智能根因诊断管线（第 4 周）
 
@@ -86,9 +145,8 @@ flowchart LR
 
 ## 5. 启动就绪机制（KB 状态机）
 
-- 启动即后台线程预热嵌入模型与知识库：`loading → ready / unavailable`（unavailable 为粘性终态，不随请求重试）。
-- `/api/health` 上报 `kb_state` / `kb_error`；桌面壳启动画面等待就绪（超 8 秒可点「跳过」）；前端每 2 秒轮询、未就绪时拦截提问。
-- 首次加载嵌入模型约 20~40 秒（缓存后 3~5 秒）。
+- 正常启动会在后台尝试准备 Ollama 和预热知识库，状态从 loading 进入 ready 或 unavailable。保存模型配置会使旧预热结果失效。`--demo` 或 `OA_ENABLE_BACKGROUND_STARTUP=0` 跳过启动时预热。
+- `/api/health` 用于存活检查。`/api/ready` 校验数据库连接。知识库的可用性由 `kb_state` 单独说明。页面可见且位于问答、知识库或设置时，每 5 秒刷新一次模型就绪状态。
 
 ## 6. 可观测与安全（第 5 周）
 
@@ -108,7 +166,7 @@ flowchart LR
 
 | 存储 | 位置 | 内容 |
 |---|---|---|
-| SQLite | `data/oa_ops.db` | 对话历史、巡检记录、诊断报告、审计事件 |
+| SQLite | `data/oa_ops.db` | 对话历史、巡检批次、诊断报告与所属账号、会话及认证审计 |
 | Chroma | `data/chroma_db` | 知识库向量（语义切块，chunk_uid） |
 | BM25 索引 | 内存缓存（语料变更自动失效重建） | jieba 分词倒排 |
 | 知识图谱 | `data/knowledge_graph/` | NetworkX 图 + JSONL 持久化 |
@@ -120,14 +178,14 @@ flowchart LR
 |---|---|
 | 新增日志故障规则 | `agents/log_analysis_agent.py → FAULT_RULES`（正则 + 建议，纯确定性） |
 | 新增诊断信号规则 | `agents/incident_rules.py`（23 组 LOG_RULES + 巡检/告警检查） |
-| 新增 API 端点 | `ui/routers/` 扩展路由 → `ui/server.py` 注册；同步 `docs/API.md` |
+| 新增 API 端点 | `ui/routers/` 扩展路由 → `ui/server.py` 注册；同步 `API.md` 和 `docs/API.md` |
 | 调整检索阈值 | `config.yaml → knowledge_base.retrieval.thresholds`（改前先复跑 evals） |
 | 新增评测 | `evals/`：语料 → 标注集 / 案例 → 运行器 → 报告 |
-| 打包 / 更新绿色版 | `scripts/打包绿色版.bat` / `scripts/更新绿色版代码.bat`（业务代码走 app/ 外置） |
+| 打包 / 更新绿色版 | `scripts/打包绿色版.bat /isolated`，输出至新的 preview 目录 |
 
 ## 9. 工程与质量门
 
-- CI（`.github/workflows/quality.yml`）：quality（Ruff ×2 / Pyright / pytest / 覆盖率 / compileall）+ docker-core（镜像构建 + 健康冒烟）。
+- CI（`.github/workflows/quality.yml`）：quality（Ruff ×2 / Pyright / pytest / 覆盖率 / compileall / JS 语法校验）+ docker-core（镜像构建 + 健康冒烟）。
 - 本地等价：`uv sync --locked --dev && uv run pytest --cov && uv run ruff check . && uv run pyright`。
 - 测试约定：全离线运行、mock 外部边界、禁外部网络（仅本机回环允许）。
 - 版本节奏：每阶段独立分支 + PR（见 CHANGELOG.md 的 v3.0.0「六周工程」）。
