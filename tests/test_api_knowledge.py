@@ -9,6 +9,7 @@ are tested directly.
 
 import json
 import os
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -112,6 +113,13 @@ def fake_kb(monkeypatch):
 # ============ 知识库管理端点 ============
 
 
+def _confirmed(client, path, data=None):
+    target = (data or {}).get("doc_name", "")
+    preview = client.post("/api/operations/preview", data={"path": path, "target": target})
+    assert preview.status_code == 200
+    return client.post(path, data=data, headers={"X-OA-Approval": preview.json()["approval"]})
+
+
 def test_kb_ready_endpoints_delegate_to_agent(client, fake_kb) -> None:
     assert client.post("/api/kb/ask", data={"question": "OA 502 怎么处理"}).json() == {
         "result": "回答: OA 502 怎么处理"
@@ -119,8 +127,9 @@ def test_kb_ready_endpoints_delegate_to_agent(client, fake_kb) -> None:
     assert client.get("/api/kb/list").json() == {"result": ["运维手册.md", "故障案例.pdf"]}
     assert client.get("/api/kb/stats").json() == {"result": {"documents": 2, "chunks": 10}}
     assert client.get(f"/api/kb/document/{quote('运维手册.md')}").json() == {"result": "全文:运维手册.md"}
-    assert client.post("/api/kb/delete", data={"doc_name": "运维手册.md"}).json() == {"result": "已删除:运维手册.md"}
-    assert client.post("/api/kb/clear").json() == {"result": "知识库已清空"}
+    deleted = _confirmed(client, "/api/kb/delete", data={"doc_name": "运维手册.md"})
+    assert deleted.json() == {"result": "已删除:运维手册.md"}
+    assert _confirmed(client, "/api/kb/clear").json() == {"result": "知识库已清空"}
     assert fake_kb.calls == [("query", "OA 502 怎么处理")]
 
 
@@ -143,7 +152,7 @@ def test_kb_endpoints_report_unavailable_state(client, monkeypatch) -> None:
         "result": "知识库引擎不可用：缺少 API Key",
     }
     assert client.get("/api/kb/stats").json()["state"] == "unavailable"
-    assert client.post("/api/kb/clear").json()["state"] == "unavailable"
+    assert _confirmed(client, "/api/kb/clear").json()["state"] == "unavailable"
 
 
 def test_kb_import_uploads_parses_and_cleans_up(client, fake_kb, tmp_path, monkeypatch) -> None:
@@ -153,7 +162,7 @@ def test_kb_import_uploads_parses_and_cleans_up(client, fake_kb, tmp_path, monke
 
     assert body == {"result": "已导入 运维手册.md"}
     assert fake_kb.calls == [("import", "运维手册.md")]
-    uploads = tmp_path / "data" / "uploads"
+    uploads = Path(os.environ["OA_DATA_DIR"]) / "uploads"
     assert uploads.is_dir()
     assert list(uploads.iterdir()) == []  # 上传的临时文件已被清理
 
@@ -562,8 +571,8 @@ class _RecordingLock:
 def test_kb_mutation_lock_wraps_delete_and_clear(client, fake_kb, monkeypatch) -> None:
     lock = _RecordingLock()
     monkeypatch.setattr(server, "_KB_MUTATION_LOCK", lock)
-    client.post("/api/kb/delete", data={"doc_name": "x.pdf"})
-    client.post("/api/kb/clear")
+    _confirmed(client, "/api/kb/delete", data={"doc_name": "x.pdf"})
+    _confirmed(client, "/api/kb/clear")
     assert lock.entries == 2
 
 
@@ -582,3 +591,21 @@ def test_next_or_end_helper() -> None:
     assert server._next_or_end(it) == 1
     assert server._next_or_end(it) == 2
     assert server._next_or_end(it) is server._STREAM_END
+
+def test_kb_requires_single_use_target_bound_approval(client, fake_kb) -> None:
+    path = "/api/kb/delete"
+    form = {"doc_name": "A.md"}
+    assert client.post(path, data=form).status_code == 409
+    preview = client.post("/api/operations/preview", data={"path": path, "target": "A.md"})
+    headers = {"X-OA-Approval": preview.json()["approval"]}
+    assert client.post(path, data={"doc_name": "B.md"}, headers=headers).status_code == 409
+    second = client.post("/api/operations/preview", data={"path": path, "target": "A.md"})
+    headers = {"X-OA-Approval": second.json()["approval"]}
+    assert client.post(path, data=form, headers=headers).status_code == 200
+    assert client.post(path, data=form, headers=headers).status_code == 409
+    assert client.post("/api/kb/clear").status_code == 409
+
+def test_repeated_batch_items_share_one_query(client, fake_kb) -> None:
+    response = client.post("/api/kb/batch-ask", data={"questions": "same\nsame"})
+    assert response.json()["total"] == 2
+    assert fake_kb.calls.count(("query", "same")) == 1

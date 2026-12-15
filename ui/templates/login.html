@@ -8,9 +8,9 @@
     :root { --bg:#0f1115; --card:#171a21; --border:#262b36; --text:#e6e9ef; --muted:#8b93a3; --primary:#4f8cff; --danger:#ff5c5c; }
     * { box-sizing: border-box; }
     body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
-      background:radial-gradient(1200px 600px at 50% -10%, #1b2233 0%, var(--bg) 55%);
+      background:var(--bg);
       color:var(--text); font-family:"Segoe UI","Microsoft YaHei",sans-serif; }
-    .login-card { width:360px; background:var(--card); border:1px solid var(--border); border-radius:14px;
+    .login-card { width:min(360px, 92vw); background:var(--card); border:1px solid var(--border); border-radius:14px;
       padding:32px 28px; box-shadow:0 24px 64px rgba(0,0,0,.45); }
     .login-logo { font-size:34px; text-align:center; margin-bottom:6px; }
     h1 { font-size:18px; margin:0 0 4px; text-align:center; }
@@ -25,13 +25,19 @@
     .error { display:none; margin-top:14px; padding:9px 12px; border-radius:8px;
       background:rgba(255,92,92,.12); border:1px solid rgba(255,92,92,.4); color:var(--danger); font-size:12.5px; }
     .footer { margin-top:18px; text-align:center; color:var(--muted); font-size:11px; }
+    @media (prefers-color-scheme: light) {
+      :root { --bg:#f4f6fa; --card:white; --text:#16253d; --border:#d8e0eb; --muted:#53637c; --primary:#2159bd; }
+      input { background:white; }
+      .login-card { box-shadow:0 8px 32px #233b6012; }
+    }
+    .login-logo { color:var(--primary); font-weight:700; letter-spacing:-2px; }
   </style>
 </head>
 <body>
   <form class="login-card" id="login-form">
-    <div class="login-logo">🛠️</div>
+    <div class="login-logo" aria-hidden="true">OA</div>
     <h1>OA运维Agent</h1>
-    <div class="subtitle">请登录以继续（远端访问已启用认证）</div>
+    <div class="subtitle">登录运维工作区</div>
     <label for="username">用户名</label>
     <input id="username" name="username" autocomplete="username" required>
     <label for="password">密码</label>
@@ -44,7 +50,7 @@
     (function () {
       var params = new URLSearchParams(location.search);
       var next = params.get('next') || '/';
-      if (next.charAt(0) !== '/') next = '/';
+      if (!/^\/(?![\/\\])/.test(next) || /[\x00-\x1f]/.test(next)) next = '/';
       var errorBox = document.getElementById('login-error');
       var submit = document.getElementById('login-submit');
       function showError(text) { errorBox.textContent = text; errorBox.style.display = 'block'; }

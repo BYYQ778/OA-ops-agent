@@ -21,6 +21,7 @@ SQLite 持久化层，管理巡检记录、告警历史、日志分析记录。
 import os
 import atexit
 import sqlite3
+import weakref
 import json
 import threading
 import time
@@ -32,6 +33,10 @@ from utils.config import config, get_app_root
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class _ThreadConnection(sqlite3.Connection):
+    """Weak-referenceable handle, used by its creating thread until coordinated shutdown."""
 
 
 class Database:
@@ -71,6 +76,8 @@ class Database:
 
         self._db_path = str(db_path)
         self._conn_local = threading.local()
+        self._handles = weakref.WeakSet()
+        self._handles_lock = threading.Lock()
         logger.info(f"数据库初始化: {db_path}")
         self._init_tables()
 
@@ -82,7 +89,9 @@ class Database:
     def _conn(self) -> sqlite3.Connection:
         """获取当前线程的数据库连接（自动创建）"""
         if not hasattr(self._conn_local, "conn") or self._conn_local.conn is None:
-            self._conn_local.conn = sqlite3.connect(self._db_path)
+            self._conn_local.conn = sqlite3.connect(self._db_path, check_same_thread=False, factory=_ThreadConnection)
+            with self._handles_lock:
+                self._handles.add(self._conn_local.conn)
             self._conn_local.conn.row_factory = sqlite3.Row
             self._conn_local.conn.execute("PRAGMA journal_mode=WAL")
             self._conn_local.conn.execute("PRAGMA foreign_keys=ON")
@@ -93,6 +102,11 @@ class Database:
         with self._lock:
             conn = self._conn
             conn.executescript("""
+                CREATE TABLE IF NOT EXISTS incident_owners (
+                    id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+                    owner TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_incident_owner ON incident_owners(owner, id);
                 -- 巡检记录表
                 CREATE TABLE IF NOT EXISTS inspection_records (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -271,7 +285,7 @@ class Database:
 
     def save_inspection_batch(self, records: List[Dict]) -> int:
         """
-        批量保存巡检记录（一次完整巡检的5项结果）。
+        批量保存同一轮的巡检记录，任一项失败时回滚整批。
 
         Args:
             records: [{"check_type": "ports", "check_type_cn": "端口检测", ...}, ...]
@@ -280,8 +294,10 @@ class Database:
             保存的记录数
         """
         check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        import uuid
+        batch_id = uuid.uuid4().hex
         count = 0
-        with self._lock:
+        with self._lock, self._conn:
             for r in records:
                 self._conn.execute(
                     """INSERT INTO inspection_records
@@ -295,13 +311,22 @@ class Database:
                         r.get("result", ""),
                         r.get("status", "normal"),
                         r.get("is_simulated", 1),
-                        json.dumps(r.get("extra", {}), ensure_ascii=False),
+                        json.dumps({**r.get("extra", {}), "_batch": batch_id}, ensure_ascii=False),
                     )
                 )
                 count += 1
             self._conn.commit()
         logger.info(f"批量保存 {count} 条巡检记录")
         return count
+
+    def latest_real_batch(self, limit=64):
+        """Never cross an inspection boundary or substitute an older real run."""
+        rows = self.get_inspection_history(days=1, limit=limit)
+        if not rows or rows[0]["is_simulated"]:
+            return []
+        first = json.loads(rows[0]["extra_json"] or "{}").get("_batch")
+        return [r for r in rows if not r["is_simulated"] and r["check_time"] == rows[0]["check_time"]
+                and json.loads(r["extra_json"] or "{}").get("_batch") == first]
 
     def get_inspection_history(
         self,
@@ -333,7 +358,7 @@ class Database:
             sql += " AND status = ?"
             params.append(status)
 
-        sql += " ORDER BY check_time DESC LIMIT ?"
+        sql += " ORDER BY check_time DESC, id DESC LIMIT ?"
         params.append(limit)
 
         cursor = self._conn.execute(sql, params)
@@ -471,7 +496,7 @@ class Database:
 
     # ========== 根因诊断记录（第 4 周）==========
 
-    def save_incident(self, report: Dict, service: str = "", host: str = "", source: str = "") -> str:
+    def save_incident(self, report: Dict, service: str = "", host: str = "", source: str = "", owner: str = "") -> str:
         """保存根因诊断报告。
 
         Args:
@@ -485,7 +510,7 @@ class Database:
         incident_id = str(report["incident_id"])
         root = report.get("root_cause") or {}
         created_at = str(report.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """INSERT OR REPLACE INTO incidents
                    (id, created_at, service, host, status, root_cause, root_title,
@@ -505,12 +530,16 @@ class Database:
                     json.dumps(report.get("events") or [], ensure_ascii=False),
                 ),
             )
-            self._conn.commit()
+            if owner:
+                self._conn.execute("INSERT INTO incident_owners(id,owner) VALUES(?,?)", (incident_id, owner))
         return incident_id
 
-    def get_incident(self, incident_id: str) -> Optional[Dict]:
+    def get_incident(self, incident_id: str, owner: str = "") -> Optional[Dict]:
         """按编号取诊断报告（report/events 为解析后的 JSON；不存在返回 None）。"""
-        cursor = self._conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,))
+        cursor = self._conn.execute(
+            "SELECT i.* FROM incidents i LEFT JOIN incident_owners o USING(id) "
+            "WHERE i.id = ? AND COALESCE(o.owner, '') = ?", (incident_id, owner)
+        )
         row = cursor.fetchone()
         if row is None:
             return None
@@ -525,12 +554,13 @@ class Database:
             data["events"] = []
         return data
 
-    def list_incidents(self, limit: int = 50) -> List[Dict]:
+    def list_incidents(self, limit: int = 50, owner: str = "") -> List[Dict]:
         """诊断记录摘要列表（按生成时间倒序）。"""
         cursor = self._conn.execute(
             """SELECT id, created_at, service, host, status, root_cause, root_title, confidence
-               FROM incidents ORDER BY created_at DESC, rowid DESC LIMIT ?""",
-            (limit,),
+               FROM incidents i LEFT JOIN incident_owners o USING(id)
+               WHERE COALESCE(o.owner, '') = ? ORDER BY created_at DESC, i.rowid DESC LIMIT ?""",
+            (owner, limit),
         )
         return [dict(row) for row in cursor.fetchall()]
 
@@ -608,9 +638,35 @@ class Database:
             self._conn.commit()
         return conv_id
 
+    def ensure_conversation(self, conversation_id: str, title: str):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET title=excluded.title
+                   WHERE message_count=0 AND title IN ('', '新对话')""", (conversation_id, title, now, now)
+            )
+
+    def save_turn(self, conversation_id: str, question: str, answer: str):
+        """Commit both messages and the counter together, or roll back the whole turn."""
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._conn:
+            seq = self._conn.execute(
+                "SELECT COALESCE(MAX(seq),-1)+1 FROM conversation_messages WHERE conversation_id=?",
+                (conversation_id,)
+            ).fetchone()[0]
+            self._conn.executemany(
+                "INSERT INTO conversation_messages(conversation_id,role,content,seq,created_at) VALUES(?,?,?,?,?)",
+                [(conversation_id, "user", question, seq, now), (conversation_id, "assistant", answer, seq + 1, now)]
+            )
+            self._conn.execute(
+                "UPDATE conversations SET updated_at=?, message_count=message_count+2 WHERE id=?",
+                (now, conversation_id)
+            )
+
     def save_message(self, conversation_id: str, role: str, content: str) -> int:
         """保存一条对话消息；同时更新会话的 updated_at 与 message_count。"""
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq "
                 "FROM conversation_messages WHERE conversation_id = ?",
@@ -632,24 +688,24 @@ class Database:
             return cursor.lastrowid
 
     def get_conversation_messages(self, conversation_id: str, limit: int = 200) -> List[Dict]:
-        """获取某对话的全部消息（按 seq 升序）。"""
+        """最近 limit 条，返回时按 seq 升序。"""
         cursor = self._conn.execute(
             "SELECT id, role, content, seq, created_at FROM conversation_messages "
-            "WHERE conversation_id = ? ORDER BY seq ASC LIMIT ?",
+            "WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
             (conversation_id, limit)
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return [dict(row) for row in reversed(cursor.fetchall())]
 
-    def list_conversations(self, limit: int = 50) -> List[Dict]:
+    def list_conversations(self, limit: int = 50, owner: str = "") -> List[Dict]:
         """对话列表：按最近更新倒序，附带首条用户消息预览。"""
         cursor = self._conn.execute(
             """SELECT c.id, c.title, c.created_at, c.updated_at, c.message_count,
-                      (SELECT m.content FROM conversation_messages m
+                      (SELECT substr(m.content, 1, 96) FROM conversation_messages m
                        WHERE m.conversation_id = c.id AND m.role = 'user'
                        ORDER BY m.seq ASC LIMIT 1) AS preview
                FROM conversations c
-               ORDER BY c.updated_at DESC LIMIT ?""",
-            (limit,)
+               WHERE c.id GLOB ? ORDER BY c.updated_at DESC, c.rowid DESC LIMIT ?""",
+            (f"@{owner}:*" if owner else "[^@]*", limit)
         )
         return [dict(row) for row in cursor.fetchall()]
 
@@ -676,6 +732,13 @@ class Database:
             self._conn.commit()
             return cursor.rowcount > 0
     # ========== 工具方法 ==========
+
+    def is_ready(self) -> bool:
+        try:
+            self._conn.execute("SELECT id FROM inspection_records LIMIT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
 
     def get_db_stats(self) -> Dict:
         """获取数据库统计信息"""
@@ -706,14 +769,19 @@ class Database:
 
     def close_all(self):
         """强制关闭所有连接并 checkpoint WAL（进程退出时调用）"""
-        had_connection = hasattr(self._conn_local, "conn") and self._conn_local.conn is not None
-        if had_connection:
-            try:
-                self._conn_local.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                self._conn_local.conn.close()
-            except Exception:
-                pass
+        # Called only after request workers have drained. Do not close a live request's connection.
+        with self._handles_lock:
+            handles = list(self._handles)
+            self._handles.clear()
+            self._conn_local = threading.local()
             self._conn_local.conn = None
+        for conn in handles:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
 
 
 # 全局单例

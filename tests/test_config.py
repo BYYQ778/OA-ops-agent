@@ -247,3 +247,8 @@ def test_reload_picks_up_yaml_edits_and_env_placeholders(tmp_path, monkeypatch) 
         assert cfg.config.get("llm.api_key") == "default-token"
     finally:
         cfg.config._data = original_data
+
+def test_environment_cannot_change_yaml_structure(monkeypatch) -> None:
+    value = "a: b # quoted\nother: true"
+    monkeypatch.setenv("OA_TEST_VALUE", value)
+    assert cfg.config._parse("secret: ${OA_TEST_VALUE:}\n") == {"secret": value}

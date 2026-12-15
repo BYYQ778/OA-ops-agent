@@ -34,8 +34,12 @@ ENV UV_PYTHON_DOWNLOADS=never \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-# 复制项目文件
-COPY . .
+# 仅带入运行时源码和默认配置，避免把工作树、凭据、用户数据打进镜像。
+COPY main.py config.yaml ./
+COPY ui ./ui
+COPY agents ./agents
+COPY utils ./utils
+ENV OA_AUTH_BYPASS_LOOPBACK=0 OA_CONFIG_READONLY=1
 
 # 创建数据目录
 RUN mkdir -p data/inspection_logs data/chroma_db

@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import re
 import asyncio
+import threading
+import time
 from datetime import datetime
 from collections import deque
 from typing import Optional, List, Dict, Any
@@ -32,25 +34,14 @@ logger = get_logger(__name__)
 # ============================================================================
 
 def _extract_number(text: str) -> Optional[float]:
-    """从文本中提取第一个数字（整数或浮点数）"""
-    m = re.search(r"(\d+\.?\d*)", text)
+    """从文本中只提取显式百分比，避免把主机名或总容量当成用量"""
+    m = re.search(r"(\d+\.?\d*)\s*%", text)
     return float(m.group(1)) if m else None
 
 
 def _parse_status(text: str) -> str:
-    """
-    从巡检文本判定状态等级。
-
-    Returns:
-        "error"  — 含 [严重] 或 [异常]
-        "warning" — 含 [告警]
-        "normal"  — 其他（含 [正常] 和 [信息]）
-    """
-    if re.search(r"\[严重\]|\[异常\]", text):
-        return "error"
-    if re.search(r"\[告警\]", text):
-        return "warning"
-    return "normal"
+    from utils.inspection_status import classify_result
+    return classify_result(text)
 
 
 def _parse_ports(text: str) -> Dict:
@@ -254,6 +245,12 @@ def _parse_memory(text: str) -> Dict:
     }
 
 
+def _parse_cpu(text: str) -> Dict:
+    match = re.search(r"CPU 使用率[：:]\s*(\d+\.?\d*)%", text)
+    return {"type": "cpu", "name": "CPU 使用", "status": _parse_status(text if match else text + " [未知]"),
+            "summary": match[1] + "%" if match else "无数据", "items": []}
+
+
 # 解析器注册表
 _CHECK_PARSERS = {
     "ports": _parse_ports,
@@ -261,11 +258,14 @@ _CHECK_PARSERS = {
     "oa": _parse_oa_service,
     "disk": _parse_disk,
     "memory": _parse_memory,
+    "cpu": _parse_cpu,
 }
 
 def _classify_chunk(text: str) -> Optional[str]:
     """根据文本内容判断属于哪个检测类型"""
     head = text[:120]
+    if "CPU检测" in head:
+        return "cpu"
     if "端口" in head or "PORT_" in head:
         return "ports"
     if "Nginx" in head or "NGINX" in head:
@@ -282,7 +282,7 @@ def _classify_chunk(text: str) -> Optional[str]:
 
 def _split_inspection_text(raw_text: str) -> Dict[str, str]:
     """
-    将完整巡检文本按检测项拆分为 5 段。
+    将完整巡检文本按检测项拆分。
 
     策略（按优先级）：
     1. [HOSTNAME] XXX检测:  → 主分界（本机/SSH 格式）
@@ -306,7 +306,7 @@ def _split_inspection_text(raw_text: str) -> Dict[str, str]:
 
     # [HOSTNAME] XXX检测: 格式（优先级最高）
     hostname_markers = list(re.finditer(
-        r"^\[[A-Za-z0-9\-_.]+\]\s*(端口|Nginx|OA应用|磁盘|内存)\S*",
+        r"^\[(?!(?:正常|告警|严重|异常|错误|信息|未知)\])[\w\-.:]+\]\s*(端口|Nginx|OA应用|磁盘|内存|CPU)\S*",
         raw_text, re.MULTILINE
     ))
     if hostname_markers:
@@ -440,7 +440,12 @@ def _extract_timeseries_point(checks: List[Dict], timestamp: str) -> Dict:
             if pct is not None and pct <= 100:
                 key = item["label"].replace(" ", "_").replace("/", "_").lower()
                 point[key] = pct
+                if check["type"] == "disk":
+                    point["disk_pct"] = max(point.get("disk_pct", 0), pct)
 
+    for c in checks:
+        if c["type"] == "cpu":
+            point["cpu_pct"] = _extract_number(c.get("summary", ""))
     # 内存特殊处理
     mem_check = next((c for c in checks if c["type"] == "memory"), None)
     if mem_check:
@@ -478,9 +483,11 @@ class DashboardManager:
             return
         self._initialized = True
 
+        self._mutex = threading.RLock()
+        self._loops = {}
         self._subscribers: list[asyncio.Queue] = []
         self._latest_metrics: Optional[Dict[str, Any]] = None
-        self._history: deque = deque(maxlen=120)  # 30s × 120 = 60min
+        self._history: deque = deque(maxlen=720)  # up to one hour at five-second intervals
         logger.info("DashboardManager 初始化完成")
 
     # ---- 发布 ----
@@ -498,30 +505,33 @@ class DashboardManager:
             logger.error(f"指标解析失败: {e}")
             return
 
-        self._latest_metrics = metrics
 
         # 提取时间序列数据点
         ts_point = _extract_timeseries_point(
             metrics.get("checks", []),
             metrics.get("timestamp", "")
         )
-        self._history.append(ts_point)
+        with self._mutex:
+            self._latest_metrics = metrics
+            self._history.append((time.monotonic(), ts_point))
+            subscribers = [(q, self._loops.get(q)) for q in self._subscribers]
+        for q, loop in subscribers:
+            if loop is None:
+                self._deliver(q, metrics)
+            else:
+                try:
+                    loop.call_soon_threadsafe(self._deliver, q, metrics)
+                except RuntimeError:
+                    self.unsubscribe(q)
 
-        # 广播给所有订阅者
-        dead: list = []
-        for q in self._subscribers:
-            try:
-                q.put_nowait(metrics)
-            except asyncio.QueueFull:
-                # 队列满了，丢弃本次推送（订阅者消费太慢）
-                pass
-            except Exception:
-                dead.append(q)
-
-        for q in dead:
-            self._subscribers.remove(q)
-
-        logger.debug(f"指标已推送至 {len(self._subscribers)} 个订阅者")
+    def _deliver(self, q, metrics):
+        try:
+            q.put_nowait(metrics)
+        except asyncio.QueueFull:
+            q.get_nowait()
+            q.put_nowait(metrics)
+        except Exception:
+            self.unsubscribe(q)
 
     # ---- 订阅 ----
 
@@ -533,14 +543,21 @@ class DashboardManager:
             asyncio.Queue，最大容量 16（防止慢客户端拖垮服务端）
         """
         q: asyncio.Queue = asyncio.Queue(maxsize=16)
-        self._subscribers.append(q)
+        with self._mutex:
+            self._subscribers.append(q)
+            try:
+                self._loops[q] = asyncio.get_running_loop()
+            except RuntimeError:
+                pass  # Synchronous consumers do not have an event loop.
         logger.info(f"新增 SSE 订阅者，当前共 {len(self._subscribers)} 个")
         return q
 
     def unsubscribe(self, q: asyncio.Queue):
         """移除订阅队列（客户端断开时调用）"""
         try:
-            self._subscribers.remove(q)
+            with self._mutex:
+                self._loops.pop(q, None)
+                self._subscribers.remove(q)
             logger.info(f"移除 SSE 订阅者，当前共 {len(self._subscribers)} 个")
         except ValueError:
             pass
@@ -561,9 +578,9 @@ class DashboardManager:
         Returns:
             时间序列数据点列表，已按时间排序
         """
-        max_points = minutes * 2  # 按 30s 间隔估算
-        points = list(self._history)[-max_points:]
-        return points
+        cutoff = time.monotonic() - minutes * 60
+        with self._mutex:
+            return [point for when, point in self._history if when >= cutoff]
 
 
 # 全局单例

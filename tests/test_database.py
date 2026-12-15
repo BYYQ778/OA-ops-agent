@@ -366,3 +366,45 @@ def test_incident_same_id_overwrites(tmp_path) -> None:
     assert len(rows) == 1
     assert rows[0]["status"] == "ok"
     database.close()
+
+def test_recent_turns_atomic_failure_and_preview(tmp_path) -> None:
+    import sqlite3
+
+    import pytest
+
+    store = Database(tmp_path / "turns.db")
+    cid = store.create_conversation()
+    for i in range(105):
+        store.save_turn(cid, "q" * 100, str(i))
+    assert store.get_conversation_messages(cid, 2)[-1]["content"] == "104"
+    assert len(store.list_conversations()[0]["preview"]) == 96
+    with pytest.raises(sqlite3.IntegrityError):
+        store.save_turn(cid, "rollback", None)  # type: ignore[arg-type]
+    assert store.list_conversations()[0]["message_count"] == 210
+    assert store.get_conversation_messages(cid, 1)[0]["content"] == "104"
+    store.close()
+
+
+def test_inspection_batches_cannot_merge_or_reuse_demo(tmp_path) -> None:
+    store = Database(tmp_path / "batches.db")
+    for label in ("first", "second"):
+        store.save_inspection_batch([{"is_simulated": False, "result": label}])
+    assert [r["result"] for r in store.latest_real_batch()] == ["second"]
+    store.save_inspection_batch([{"is_simulated": True}])
+    assert not store.latest_real_batch()
+    store.close()
+
+def test_drained_worker_connections_close_and_reopen(tmp_path) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pytest
+
+    store = Database(tmp_path / "workers.db")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(lambda: store._conn).result()
+        store.close_all()
+        with pytest.raises(sqlite3.ProgrammingError):
+            pool.submit(old.execute, "SELECT 1").result()
+        assert pool.submit(store.is_ready).result()
+    store.close_all()

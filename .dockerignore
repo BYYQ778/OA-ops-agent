@@ -23,12 +23,18 @@ venv/
 *.pem
 *.key
 
-# 数据目录
-data/chroma_db/
-data/inspection_logs/*.log
-data/oa_ops.db
-data/oa_ops.db-shm
-data/oa_ops.db-wal
+# 数据目录及本地构建副本
+data/
+uploads/
+dist-*/
+build-*/
+pytest-of-*/
+.env.*
+**/.env
+**/.env.*
+**/*.sqlite*
+**/*.db*
+.eval-index*/
 
 # IDE
 .vscode/

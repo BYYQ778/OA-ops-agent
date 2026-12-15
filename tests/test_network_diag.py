@@ -590,6 +590,8 @@ def test_http_health_check_redirect_handler_validates_each_hop(monkeypatch) -> N
     )
     assert followed is not None
     assert followed.full_url == "https://oa.example.com/login"
+    with pytest.raises(network._RedirectBlockedError, match="跨主机"):
+        handler.redirect_request(request, fp, 302, "Found", headers, "https://other.example.com/")
 
 
 class _FakeLlmMessage:

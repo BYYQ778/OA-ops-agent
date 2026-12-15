@@ -76,9 +76,23 @@ def _read_env_key(name: str) -> str:
     return ""
 
 
+def prepared_index() -> Path:
+    root = INDEX_DIR / "hybrid"
+    pointer = root / "current.txt"
+    if not pointer.is_file():
+        return root  # Support legacy indexes stored directly at the root.
+    name = pointer.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"run-[a-zA-Z0-9_-]+", name) or (root / name).resolve().parent != root.resolve():
+        raise ValueError("评测索引名称无效")
+    return root / name
+
+
 def prepare_index() -> int:
     pipeline = HybridPipeline(INDEX_DIR / "hybrid", collection_name=AGENT_COLLECTION)
-    return pipeline.build_index(CORPUS_DIR)
+    count = pipeline.build_index(CORPUS_DIR)
+    from utils.config import atomic_text
+    atomic_text(pipeline.index_dir / "current.txt", pipeline.build_dir.name)
+    return count
 
 
 def build_agent(provider: str) -> Any:
@@ -86,7 +100,7 @@ def build_agent(provider: str) -> Any:
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     import agents.knowledge_agent as ka
 
-    ka.CHROMA_DB_DIR = str(INDEX_DIR / "hybrid")  # 重定向到评测索引（仅本进程）
+    ka.CHROMA_DB_DIR = str(prepared_index())  # 重定向到评测索引（仅本进程）
     from utils.config import config as app_config
 
     if provider == "ollama":
@@ -164,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.prepare:
         count = prepare_index()
-        print(f"子集索引已构建: {count} 块 → {INDEX_DIR / 'hybrid'}（collection={AGENT_COLLECTION}）")
+        print(f"子集索引已构建: {count} 块 → {prepared_index()}（collection={AGENT_COLLECTION}）")
         return 0
 
     provider = args.provider
@@ -185,13 +199,13 @@ def main(argv: list[str] | None = None) -> int:
             return 4
         status = {"ready": True, "models": []}
 
-    if not (INDEX_DIR / "hybrid").exists():
+    if not (prepared_index() / "chroma.sqlite3").is_file():
         count = prepare_index()
         print(f"子集索引已构建: {count} 块")
 
     if args.check:
         print(f"provider={provider}；" + (f"Ollama 模型列表: {status['models']}" if provider == "ollama" else "云端密钥已就绪"))
-        print(f"索引 OK: {INDEX_DIR / 'hybrid'}")
+        print(f"索引 OK: {prepared_index()}")
         return 0
 
     selected = subset

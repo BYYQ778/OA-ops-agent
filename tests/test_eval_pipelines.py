@@ -172,16 +172,19 @@ def test_build_pipelines_wires_distinct_dirs(tmp_path: Path) -> None:
     assert legacy.index_dir != hybrid.index_dir
 
 
-def test_rebuild_clears_index_dir(tmp_path: Path) -> None:
-    """重复 build_index 必须先清空目录（防止向量库重复写入）。"""
+def test_rebuild_uses_fresh_directory_and_preserves_user_files(tmp_path: Path) -> None:
+    """每轮评测都隔离，不删除已有索引和调用人目录里的文件。"""
     corpus = _write_corpus(tmp_path)
     stores: Dict[str, FakeStore] = {}
     pipeline = LegacyPipeline(tmp_path / "idx", store_factory=_factory_for(stores))
     pipeline.build_index(corpus)
+    previous = pipeline.build_dir
     marker = tmp_path / "idx" / "marker.txt"
     marker.write_text("x", encoding="utf-8")
     pipeline.build_index(corpus)
-    assert not marker.exists()
+    assert pipeline.build_dir != previous
+    assert previous.is_dir() and pipeline.build_dir.parent == marker.parent.resolve()
+    assert marker.read_text(encoding="utf-8") == "x"
 
 
 def test_hybrid_custom_collection_name(tmp_path: Path) -> None:

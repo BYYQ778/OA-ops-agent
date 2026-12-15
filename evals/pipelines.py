@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -135,14 +135,15 @@ class LegacyPipeline:
 
     def _make_store(self) -> Any:
         self.index_dir.mkdir(parents=True, exist_ok=True)
+        # Callers can supply arbitrary roots. Never remove or reuse a possibly live store.
+        self.build_dir = Path(tempfile.mkdtemp(prefix="run-", dir=self.index_dir)).resolve()
         factory = self._store_factory or _default_store_factory
-        return factory(LEGACY_COLLECTION, str(self.index_dir))
+        return factory(LEGACY_COLLECTION, str(self.build_dir))
 
     def build_index(self, corpus_dir: Path) -> int:
         """建索引：逐文档 fixed 切块（500/50）后写入向量库；返回块数。"""
         from utils.doc_parser import split_text
 
-        shutil.rmtree(self.index_dir, ignore_errors=True)  # 重建即清空，避免重复写入
         store = self._make_store()
         documents: List[Any] = []
         for path, raw in read_corpus_texts(corpus_dir):
@@ -199,14 +200,15 @@ class HybridPipeline:
 
     def _make_store(self) -> Any:
         self.index_dir.mkdir(parents=True, exist_ok=True)
+        # Callers can supply arbitrary roots. Never remove or reuse a possibly live store.
+        self.build_dir = Path(tempfile.mkdtemp(prefix="run-", dir=self.index_dir)).resolve()
         factory = self._store_factory or _default_store_factory
-        return factory(self.collection_name, str(self.index_dir))
+        return factory(self.collection_name, str(self.build_dir))
 
     def build_index(self, corpus_dir: Path) -> int:
         """建索引：逐文档语义切块（含 section/page/chunk_uid 元数据）后写入向量库。"""
         from utils.chunking import split_semantic
 
-        shutil.rmtree(self.index_dir, ignore_errors=True)  # 重建即清空，避免重复写入
         store = self._make_store()
         documents: List[Any] = []
         for path, raw in read_corpus_texts(corpus_dir):

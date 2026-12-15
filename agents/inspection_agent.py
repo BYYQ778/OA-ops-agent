@@ -376,14 +376,14 @@ class InspectionAgent:
 
 def _parse_inspection_status(result_text: str) -> str:
     """从巡检结果文本中提取状态"""
-    if "[严重]" in result_text or "[异常]" in result_text:
-        return "error"
-    elif "[告警]" in result_text:
-        return "warning"
-    return "normal"
+    from utils.inspection_status import classify_result
+    return classify_result(result_text)
 
 
-def save_inspection_to_db(results: list):
+UNSAVED_REPORT = "[未保存] 巡检记录写入失败，无法作为本次诊断依据。"
+
+
+def save_inspection_to_db(results: list) -> bool:
     """
     将巡检结果批量存入数据库。
 
@@ -394,16 +394,27 @@ def save_inspection_to_db(results: list):
     for r in results:
         r["status"] = _parse_inspection_status(r.get("result", ""))
     try:
-        db.save_inspection_batch(results)
+        return db.save_inspection_batch(results) == len(results)
     except Exception as e:
-        logger.warning(f"巡检记录入库失败: {e}")
+        logger.warning("巡检记录入库失败: %s", type(e).__name__)
+        return False
+
+
+def _persist_report(records, report):
+    """Keep the collected CLI output, but invalidate stale downstream evidence."""
+    try:
+        if save_inspection_to_db(records):
+            return
+    except Exception as exc:
+        logger.warning("巡检批次保存异常: %s", type(exc).__name__)
+    report.insert(0, UNSAVED_REPORT)
 
 
 # ========== 统一巡检入口（消除 main.py 与 ui/server.py 重复代码）==========
 
 def run_unified_inspection() -> str:
     """
-    执行完整巡检流程：SSH/local → 模拟降级 → 入库 → AI 报告。
+    实际巡检失败则报告错误。仅显式选择 simulated 时运行演示。
 
     所有调用方（main.py CLI模式、ui/server.py Web模式）统一使用此函数，
     避免巡检逻辑在多处重复维护。
@@ -414,7 +425,7 @@ def run_unified_inspection() -> str:
     from datetime import datetime as dt
     from utils.config import config as cfg
 
-    mode = cfg.get("inspection.mode", "simulated")
+    mode = cfg.get("inspection.mode", "local")
     report_lines: list[str] = []
     report_lines.append("=" * 55)
     db_records: list[dict] = []
@@ -425,20 +436,17 @@ def run_unified_inspection() -> str:
             from agents.inspection_real import run_ssh_inspection
             ssh_result = run_ssh_inspection()
 
-            if ssh_result["mode"] == "ssh" and ssh_result["results"]:
+            if ssh_result["mode"] == "ssh" and ssh_result.get("results"):
                 report_lines.append("OA系统巡检报告（SSH 真实检测）")
                 report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
                 report_lines.append("巡检模式: SSH 真实服务器")
                 report_lines.append("=" * 55)
                 report_lines.append("")
-                for r in ssh_result["results"]:
+                for r in ssh_result.get("results"):
                     report_lines.append(r["result"])
                     report_lines.append("")
                     db_records.append(r)
-                try:
-                    save_inspection_to_db(db_records)
-                except Exception:
-                    pass
+                _persist_report(db_records, report_lines)
                 report_lines.append("=" * 55)
                 report_lines.append("提示: SSH 真实巡检完成，数据来自远程服务器")
                 ai_report = _try_ai_report(db_records)
@@ -447,20 +455,17 @@ def run_unified_inspection() -> str:
                     report_lines.append(ai_report)
                 return "\n".join(report_lines)
 
-            elif ssh_result["mode"] == "local" and ssh_result["results"]:
+            elif ssh_result["mode"] == "local" and ssh_result.get("results"):
                 report_lines.append("OA系统巡检报告（本机真实检测）")
                 report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
-                report_lines.append("巡检模式: 本机 Windows 命令检测")
+                report_lines.append(f"巡检模式: 本机 {ssh_result.get('platform', 'Windows')} 命令检测")
                 report_lines.append("=" * 55)
                 report_lines.append("")
-                for r in ssh_result["results"]:
+                for r in ssh_result.get("results"):
                     report_lines.append(r["result"])
                     report_lines.append("")
                     db_records.append(r)
-                try:
-                    save_inspection_to_db(db_records)
-                except Exception:
-                    pass
+                _persist_report(db_records, report_lines)
                 report_lines.append("=" * 55)
                 report_lines.append(f"  共 {len(ssh_result['results'])} 项检测完成")
                 ai_report = _try_ai_report(db_records)
@@ -474,7 +479,7 @@ def run_unified_inspection() -> str:
                 report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
                 report_lines.append("=" * 55)
                 report_lines.append("")
-                report_lines.append(f"  {ssh_result.get('error', 'SSH 连接失败')}")
+                report_lines.append("  SSH 连接失败，请核对服务、主机指纹和认证配置。")
                 report_lines.append("")
                 report_lines.append("排查建议:")
                 report_lines.append("  1. 检查 config.yaml → inspection.ssh_hosts 配置")
@@ -483,26 +488,23 @@ def run_unified_inspection() -> str:
                 report_lines.append("  4. 如需使用模拟模式: 修改 inspection.mode 为 simulated")
                 return "\n".join(report_lines)
 
+            return f"[错误] {mode} 巡检失败，未获取有效检测结果。"
         except ImportError:
             if mode == "ssh":
                 return "SSH 巡检失败: paramiko 未安装。请执行 pip install paramiko"
+            return "[错误] 巡检模块或依赖不可用"
         except Exception as e:
-            logger.warning(f"真实巡检异常: {e}")
+            logger.warning("真实巡检异常: %s", type(e).__name__)
             if mode == "ssh":
-                return f"SSH 巡检失败: {e}"
+                return "SSH 巡检失败: 检查服务配置及本地日志"
 
-    # ---- 降级：模拟巡检 ----
-    if mode == "auto":
-        report_lines.append("OA系统巡检报告（自动降级 - 模拟数据）")
-        report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        report_lines.append("巡检模式: SSH 不可用，已自动降级为模拟")
-    elif mode == "simulated":
-        report_lines.append("OA系统巡检报告（模拟数据）")
-        report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        report_lines.append("巡检模式: 模拟数据")
-    else:
-        report_lines.append("OA系统巡检报告（降级模式）")
-        report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            return "[错误] 真实巡检异常，未生成检测数据"
+
+    if mode != "simulated":
+        return "[错误] 未识别的巡检模式，请检查 inspection.mode"
+    report_lines.append("OA系统巡检报告（模拟数据）")
+    report_lines.append(f"巡检时间: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    report_lines.append("巡检模式: 模拟数据")
     report_lines.append("=" * 55)
     report_lines.append("")
 
@@ -538,16 +540,10 @@ def run_unified_inspection() -> str:
                 "is_simulated": True,
             })
 
-    try:
-        save_inspection_to_db(db_records)
-    except Exception:
-        pass
+    _persist_report(db_records, report_lines)
 
     report_lines.append("=" * 55)
-    if mode == "auto":
-        report_lines.append("提示: SSH 不可用，已自动使用模拟数据。可改为 local 使用本机检测。")
-    else:
-        report_lines.append("提示: 模拟模式使用随机数据。配置 SSH 或切换 local 模式启用真实检测。")
+    report_lines.append("提示: 模拟模式使用随机数据。配置 SSH 或切换 local 模式启用真实检测。")
 
     ai_report = _try_ai_report(db_records)
     if ai_report:

@@ -28,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--min-dense", type=float, default=None, help="覆盖 min_dense_similarity（校准用）")
     parser.add_argument("--min-bm25", type=float, default=None, help="覆盖 min_bm25_score（校准用）")
-    parser.add_argument("--keep-index", action="store_true", help="复用已有索引（默认重建）")
+    parser.add_argument("--keep-index", action="store_true", help="兼容旧参数。每次都生成新索引并保留原目录")
     args = parser.parse_args(argv)
 
     overrides = {}

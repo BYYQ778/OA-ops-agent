@@ -228,6 +228,8 @@ def test_agent_init_wires_tools_and_guardrails(log_agent) -> None:
         "model": "test-model",
         "temperature": 0.2,
         "max_tokens": 2048,
+        "timeout": 45,
+        "max_retries": 1,
     }
     assert recorded["agent_kwargs"]["tools"] == LOG_ANALYSIS_TOOLS
     system_prompt = recorded["agent_kwargs"]["system_prompt"]

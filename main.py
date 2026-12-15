@@ -48,7 +48,7 @@ def parse_args():
 示例:
   python main.py                # 启动Web界面（默认）
   python main.py --port 8080    # 指定端口启动
-  python main.py --demo         # 演示模式（离线，不需要API密钥）
+  python main.py --demo         # 仅回环启动，关闭启动时后台服务
   python main.py --cli          # 命令行交互模式
         """
     )
@@ -62,7 +62,7 @@ def parse_args():
     )
     parser.add_argument(
         "--demo", action="store_true",
-        help="演示模式：仅展示离线巡检和日志分析功能，不需要API密钥"
+        help="本机演示，禁用启动时的后台服务。手动操作仍使用实际配置"
     )
     parser.add_argument(
         "--cli", action="store_true",
@@ -94,15 +94,13 @@ def run_cli_mode():
         api_base = config.get("llm.base_url")
         api_model = config.get("llm.model")
 
-    from agents.inspection_agent import InspectionAgent
+    from agents.inspection_agent import run_unified_inspection
     from agents.log_analysis_agent import LogAnalysisAgent
 
     if provider == "ollama" or api_key:
-        insp_agent = InspectionAgent(api_key, api_base, api_model)
         log_agent = LogAnalysisAgent(api_key, api_base, api_model)
         print(f"✓ Agent已初始化（{provider}/{api_model}）\n")
     else:
-        insp_agent = None
         log_agent = None
         print("⚠ 未配置API密钥，使用离线模式\n")
 
@@ -120,11 +118,7 @@ def run_cli_mode():
             print("再见！")
             break
         elif user_input.lower() == "inspect":
-            if insp_agent:
-                print(insp_agent.run_inspection())
-            else:
-                from agents.inspection_agent import run_unified_inspection
-                print(run_unified_inspection())
+            print(run_unified_inspection())
         elif user_input.lower().startswith("log "):
             file_path = user_input[4:].strip()
             if log_agent:
@@ -154,9 +148,7 @@ def run_cli_mode():
 
 def run_demo_mode():
     """演示模式：FastAPI + 纯HTML/CSS/JS，无需API密钥"""
-    print("启动演示模式（离线功能）...")
-    print("可用功能: 离线巡检 / 正则日志分析 / 诊断工具箱")
-    print("限制: 无LLM智能汇总 / 无知识库问答\n")
+    print("本机演示模式，启动时不预热知识库。手动操作仍按实际配置执行。")
     from ui.server import run_server
     run_server(host="127.0.0.1", port=7860, enable_background_services=False)
 

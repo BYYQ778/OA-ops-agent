@@ -7,9 +7,14 @@
 
 from __future__ import annotations
 
+import os
 import time
 from http.cookies import SimpleCookie
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException
 
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -33,6 +38,14 @@ _access_logger = get_logger("oa.access")
 #: 遥测静默路径（静态资源与开发热刷新轮询，避免噪音与基数浪费）
 _SILENT_PREFIXES = ("/static/", "/favicon.ico")
 _SILENT_EXACT = {"/api/dev/version"}
+
+
+def _route_label(scope: Scope) -> str:
+    route = scope.get("route")
+    if route is None:
+        return "/<unmatched>"
+    template = getattr(route, "path", "")
+    return normalize_route("/".join("{id}" if p.startswith("{") else p for p in template.split("/")))
 
 
 def _should_track(path: str) -> bool:
@@ -66,6 +79,10 @@ class RequestContextMiddleware:
                 status_code = int(message.get("status", 500))
                 headers = list(message.get("headers") or [])
                 headers.append((b"x-request-id", request_id.encode("ascii")))
+                headers.extend([(b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"),
+                                (b"referrer-policy", b"same-origin")])
+                if not path.startswith("/static/") and not any(k.lower() == b"cache-control" for k, _ in headers):
+                    headers.append((b"cache-control", b"no-store"))
                 message["headers"] = headers
             elif message["type"] == "http.response.body" and not message.get("more_body") and not logged:
                 logged = True
@@ -75,7 +92,7 @@ class RequestContextMiddleware:
                     client_host = client[0] if client else ""
                     _access_logger.info(
                         "%s %s -> %d %.1fms client=%s req=%s",
-                        method, path, status_code,
+                        method, _route_label(scope) if path.startswith("/api/") else path, status_code,
                         duration_ms, client_host, request_id,
                     )
             await send(message)
@@ -116,7 +133,8 @@ class MetricsMiddleware:
                 status_code = int(message.get("status", 500))
             elif message["type"] == "http.response.body" and not message.get("more_body") and not recorded:
                 recorded = True
-                labels = {"method": method, "route": normalize_route(path)}
+                labels = {"method": method if method in {"GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS"} else "OTHER",
+                          "route": _route_label(scope)}
                 metrics.inc_labeled("oa_http_requests_total", {**labels, "status": str(status_code)})
                 metrics.observe("oa_http_request_duration_seconds", time.perf_counter() - start, labels)
             await send(message)
@@ -232,11 +250,44 @@ class AuthGateMiddleware:
             return
 
         path = scope.get("path", "")
+        headers = Headers(scope=scope)
+        local = is_loopback_host(_client_host(scope))
+        try:
+            authority = urlsplit("//" + headers.get("host", ""))
+            local_authority = is_loopback_host(authority.hostname or "") or (
+                _client_host(scope) == "testclient" and authority.hostname == "testserver"
+            )
+        except ValueError:
+            local_authority = False
+        if scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
+            origin = headers.get("origin")
+            expected = os.getenv("OA_PUBLIC_ORIGIN", "").rstrip("/") or (
+                scope["scheme"] + "://" + headers.get("host", "")
+            )
+            if (origin and origin.lower() != expected.lower()) or headers.get("sec-fetch-site") == "cross-site":
+                await JSONResponse({"detail": "请从当前站点提交操作"}, status_code=403)(scope, receive, send)
+                return
+            size = headers.get("content-length")
+            if size and (not size.isdecimal() or len(size) > 10 or int(size) > 21 * 1024 * 1024):
+                await JSONResponse({"detail": "请求体过大"}, status_code=413)(scope, receive, send)
+                return
+            original_receive = receive
+            received = 0
+
+            async def limited_receive():
+                nonlocal received
+                event = await original_receive()
+                received += len(event.get("body", b""))
+                if received > 21 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="请求体过大")
+                return event
+
+            receive = limited_receive
         if is_public_path(path) or not auth_enabled(app_config):
             await self.app(scope, receive, send)
             return
 
-        if bypass_loopback(app_config) and is_loopback_host(_client_host(scope)):
+        if bypass_loopback(app_config) and local and local_authority and not _cookie_token(scope):
             await self.app(scope, receive, send)
             return
 
@@ -244,7 +295,7 @@ class AuthGateMiddleware:
         token = _cookie_token(scope)
         if token:
             try:
-                record = db.get_session(hash_session_token(token))
+                record = await run_in_threadpool(db.get_session, hash_session_token(token))
             except Exception:  # noqa: BLE001 - 会话库异常按未登录处理，避免 500
                 record = None
 

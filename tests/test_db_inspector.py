@@ -8,7 +8,6 @@
 
 import subprocess
 from datetime import datetime
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -142,9 +141,10 @@ def test_exec_sql_builds_batch_command_with_database(monkeypatch) -> None:
 
     assert db._exec_sql("db01", 3307, "ops", "s3cret", "SELECT 1", database="oa") == "8.0.36"
     assert runner.call_args.args[0] == [
-        "mysql", "-hdb01", "-P3307", "-uops", "-ps3cret", "-N", "-B", "oa", "-e", "SELECT 1",
+        "mysql", "-hdb01", "-P3307", "-uops", "-N", "-B", "oa", "-e", "SELECT 1",
     ]
     assert runner.call_args.kwargs["shell"] is False
+    assert runner.call_args.kwargs["env"]["MYSQL_PWD"] == "s3cret"
     assert runner.call_args.kwargs["timeout"] == 15
     assert runner.call_args.kwargs["encoding"] == "utf-8"
 
@@ -156,7 +156,7 @@ def test_exec_sql_windows_uses_exe_and_gbk(monkeypatch) -> None:
 
     assert db._exec_sql("127.0.0.1", 3306, "root", "p", "SELECT VERSION()") == "5.7.44"
     assert runner.call_args.args[0] == [
-        "mysql.exe", "-h127.0.0.1", "-P3306", "-uroot", "-pp", "-N", "-B", "-e", "SELECT VERSION()",
+        "mysql.exe", "-h127.0.0.1", "-P3306", "-uroot", "-N", "-B", "-e", "SELECT VERSION()",
     ]
     assert runner.call_args.kwargs["shell"] is False
     assert runner.call_args.kwargs["encoding"] == "gbk"
@@ -200,7 +200,7 @@ def test_exec_redis_builds_command_with_optional_password(monkeypatch) -> None:
 
     assert db._exec_redis("redis01", 6379, "s3cret", "INFO memory") == "PONG"
     assert runner.call_args.args[0] == [
-        "redis-cli", "-h", "redis01", "-p", "6379", "-a", "s3cret", "INFO", "memory",
+        "redis-cli", "-h", "redis01", "-p", "6379", "INFO", "memory",
     ]
     assert runner.call_args.kwargs["shell"] is False
     assert runner.call_args.kwargs["timeout"] == 10
@@ -506,7 +506,7 @@ def test_exec_sqlcmd_builds_command_and_maps_login_error(monkeypatch) -> None:
 
     assert db._exec_sqlcmd("10.0.0.10", 1433, "sa", "bad", "SELECT 1") == "__ERROR__: 登录失败，请检查用户名和密码"
     assert runner.call_args.args[0] == [
-        "sqlcmd.exe", "-S", "10.0.0.10,1433", "-U", "sa", "-P", "bad",
+        "sqlcmd.exe", "-S", "10.0.0.10,1433", "-U", "sa",
         "-d", "master", "-h", "-1", "-W", "-s", "|", "-Q", "SELECT 1",
     ]
     assert runner.call_args.kwargs["shell"] is False
@@ -609,29 +609,16 @@ def test_mssql_status_skips_malformed_backup_rows(monkeypatch) -> None:
 
 # ---------- _exec_sqlplus / check_oracle_status ----------
 
-def test_exec_sqlplus_writes_query_file_and_cleans_up(tmp_path, monkeypatch) -> None:
+def test_exec_sqlplus_uses_stdin_without_creating_a_shared_file(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(db, "IS_WINDOWS", False)
     monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
-    captured = {}
-
-    def fake_run(cmd, **kwargs):
-        sql_path = Path(cmd[3][1:])
-        captured["cmd"] = cmd
-        captured["path"] = sql_path
-        captured["content"] = sql_path.read_text(encoding="utf-8")
-        return _proc(stdout="VERSION:Oracle Database 19c\n")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    out = db._exec_sqlplus("db-ora01", 1521, "system", "Ora#2026", "SELECT 1 FROM dual", "orcl")
-
-    assert out == "VERSION:Oracle Database 19c"
-    assert captured["cmd"][:3] == ["sqlplus", "-S", "system/Ora#2026@db-ora01:1521/orcl"]
-    assert captured["cmd"][3].startswith("@")
-    assert captured["content"] == (
-        "SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 500;\nSELECT 1 FROM dual\nEXIT;\n"
-    )
-    assert not captured["path"].exists()
+    runner = Mock(return_value=_proc(stdout="version"))
+    monkeypatch.setattr(subprocess, "run", runner)
+    assert db._exec_sqlplus("db-ora01", 1521, "system", "Ora#2026", "SELECT 1 FROM dual", "orcl") == "version"
+    assert runner.call_args.args[0] == ["sqlplus", "-S", "-L", "/nolog"]
+    assert 'CONNECT system/"Ora#2026"@db-ora01:1521/orcl' in runner.call_args.kwargs["input"]
+    assert "SELECT 1 FROM dual;" in runner.call_args.kwargs["input"]
+    assert not list(tmp_path.iterdir())
 
 
 def test_exec_sqlplus_defaults_to_orcl_service(tmp_path, monkeypatch) -> None:
@@ -641,7 +628,7 @@ def test_exec_sqlplus_defaults_to_orcl_service(tmp_path, monkeypatch) -> None:
 
     db._exec_sqlplus("127.0.0.1", 1521, "system", "p", "SELECT 1")
 
-    assert runner.call_args.args[0][2] == "system/p@127.0.0.1:1521/orcl"
+    assert "@127.0.0.1:1521/orcl" in runner.call_args.kwargs["input"]
     assert list(tmp_path.iterdir()) == []
 
 
@@ -693,7 +680,7 @@ def test_exec_sql_host_metacharacters_stay_in_single_argv(monkeypatch) -> None:
 
     args = runner.call_args.args[0]
     assert args == [
-        "mysql", "-hdb01; touch /tmp/pwned", "-P3306", "-uroot", "-pp", "-N", "-B", "-e", "SELECT 1",
+        "mysql", "-hdb01; touch /tmp/pwned", "-P3306", "-uroot", "-N", "-B", "-e", "SELECT 1",
     ]
     assert runner.call_args.kwargs["shell"] is False
 
@@ -706,7 +693,7 @@ def test_exec_redis_host_metacharacters_stay_in_single_argv(monkeypatch) -> None
     db._exec_redis("redis01&del *", 6379, "p", "PING")
 
     args = runner.call_args.args[0]
-    assert args == ["redis-cli", "-h", "redis01&del *", "-p", "6379", "-a", "p", "PING"]
+    assert args == ["redis-cli", "-h", "redis01&del *", "-p", "6379", "PING"]
     assert runner.call_args.kwargs["shell"] is False
 
 
@@ -722,18 +709,14 @@ def test_exec_sqlcmd_host_metacharacters_stay_in_single_argv(monkeypatch) -> Non
     assert runner.call_args.kwargs["shell"] is False
 
 
-def test_exec_sqlplus_credentials_stay_in_single_argv(tmp_path, monkeypatch) -> None:
+def test_exec_sqlplus_rejects_invalid_target(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(db, "IS_WINDOWS", False)
     monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
     runner = Mock(return_value=_proc(stdout=""))
     monkeypatch.setattr(subprocess, "run", runner)
 
-    db._exec_sqlplus("host;id", 1521, "sys", "p", "SELECT 1")
-
-    args = runner.call_args.args[0]
-    assert args[:3] == ["sqlplus", "-S", "sys/p@host;id:1521/orcl"]
-    assert args[3].startswith("@")
-    assert runner.call_args.kwargs["shell"] is False
+    assert "参数无效" in db._exec_sqlplus("host;id", 1521, "sys", "p", "SELECT 1")
+    runner.assert_not_called()
 
 
 def test_oracle_status_requires_password_and_error_hint(monkeypatch) -> None:
@@ -862,7 +845,9 @@ def test_db_agent_returns_llm_answer_for_mysql(monkeypatch) -> None:
     agent._agent = Mock()
     agent._agent.invoke.return_value = {"messages": [SimpleNamespace(content="MySQL 巡检摘要：连接正常")]}
 
-    assert agent.check_mysql("db01", 3307, "ops", "p") == "MySQL 巡检摘要：连接正常"
+    monkeypatch.setattr(db, "check_mysql_status", Mock(invoke=Mock(return_value="db01:3307 检测记录")))
+    result = agent.check_mysql("db01", 3307, "ops", "p")
+    assert "db01:3307 检测记录" in result and "MySQL 巡检摘要：连接正常" in result
     prompt = agent._agent.invoke.call_args.args[0]["messages"][0]["content"]
     assert "db01:3307" in prompt
 

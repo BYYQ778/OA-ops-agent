@@ -65,6 +65,7 @@ OA系统巡检报告（模拟数据）
 def test_extract_number_reads_first_number() -> None:
     assert dashboard._extract_number("使用率 88.5%") == 88.5
     assert dashboard._extract_number("无数据") is None
+    assert dashboard._extract_number("[主机123] 总内存 32GB") is None
 
 
 @pytest.mark.parametrize(
@@ -75,6 +76,10 @@ def test_extract_number_reads_first_number() -> None:
         ("[告警] 内存偏高", "warning"),
         ("[正常] 服务运行中", "normal"),
         ("[信息] 巡检完成", "normal"),
+        ("[信息] 未检测到 Java 进程", "warning"),
+        ("[信息] OA 可用性需独立验证", "warning"),
+        ("[信息] Nginx 未安装或未运行", "warning"),
+        ("[信息] OA_STOPPED", "error"),
     ],
 )
 def test_parse_status_levels(text, expected) -> None:
@@ -394,3 +399,22 @@ def test_dashboard_push_ignores_parse_failures(monkeypatch) -> None:
     manager.push("损坏的巡检报告")
 
     assert manager.get_latest() is None
+
+@pytest.mark.allow_hosts(["127.0.0.1", "::1", "localhost"])
+def test_sse_delivery_from_scheduler_thread(monkeypatch) -> None:
+    manager = dashboard.DashboardManager()
+    monkeypatch.setattr(manager, "_subscribers", [])
+    monkeypatch.setattr(manager, "_history", deque(maxlen=120))
+
+    async def deliver():
+        q = manager.subscribe()
+        try:
+            consumer = asyncio.create_task(q.get())
+            await asyncio.sleep(0)
+            await asyncio.to_thread(manager.push, FULL_SAMPLE)
+            assert (await asyncio.wait_for(consumer, timeout=2))["timestamp"]
+        finally:
+            manager.unsubscribe(q)
+        assert not manager._subscribers
+
+    asyncio.run(deliver(), debug=True)

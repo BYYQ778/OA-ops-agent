@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import time
@@ -41,7 +42,10 @@ def is_loopback_host(host: str) -> bool:
     normalized = (host or "").strip().lower()
     if normalized in LOOPBACK_HOSTS:
         return True
-    return normalized.startswith("127.")
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -97,6 +101,8 @@ def verify_password(password: str, stored: str) -> bool:
             salt = bytes.fromhex(parts[2])
             expected = bytes.fromhex(parts[3])
         except ValueError:
+            return False
+        if not (1 <= iterations <= 5_000_000) or not salt or len(expected) != 32:
             return False
         digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
         return hmac.compare_digest(digest, expected)

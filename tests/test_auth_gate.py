@@ -68,6 +68,21 @@ def test_loopback_bypass_passthrough() -> None:
     assert client.get("/api/auth/session").json()["mode"] == "loopback"
 
 
+def test_invalid_cookie_does_not_fall_back_to_local_admin() -> None:
+    client = TestClient(_fake_app())
+    client.cookies.set("oa_session", "expired")
+    assert client.get("/api/v1/incidents").status_code == 401
+    assert client.get("/api/auth/session").json()["mode"] == "anonymous"
+
+
+def test_public_origin_behind_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("OA_PUBLIC_ORIGIN", "https://ops.example.com/")
+    client = _remote(_fake_app())
+    path = "/api/auth/logout"
+    assert client.post(path, headers={"Origin": "https://ops.example.com"}).status_code == 200
+    assert client.post(path, headers={"Origin": "https://other.example.com"}).status_code == 403
+
+
 def test_remote_anonymous_gets_401_with_request_id() -> None:
     client = _remote(_fake_app())
     response = client.get("/api/v1/incidents")
@@ -170,3 +185,22 @@ def test_login_page_renders_anonymously() -> None:
     assert response.status_code == 200
     assert "login-form" in response.text
     assert "OA运维Agent" in response.text
+
+def test_scoped_chats_reports_and_cross_site_rejection() -> None:
+    app = _fake_app()
+    first = _remote(app)
+    second = _remote(app)
+    _login(first, "viewer", _VIEWER_PW)
+    _login(second, "admin", _ADMIN_PW)
+    cid = first.post("/api/kb/conversation").json()["conversation_id"]
+    assert cid in {r["id"] for r in first.get("/api/kb/conversations").json()["conversations"]}
+    assert cid not in {r["id"] for r in second.get("/api/kb/conversations").json()["conversations"]}
+    assert not second.post("/api/kb/conversation/delete", data={"conversation_id": cid}).json()["ok"]
+    report = first.post("/api/v1/incidents/analyze", json={}).json()["report"]
+    url = "/api/v1/incidents/" + report["incident_id"]
+    assert first.get(url).status_code == 200
+    assert second.get(url).status_code == 404
+    assert TestClient(app).post("/api/inspect/stop", headers={"Origin": "https://external.invalid"}).status_code == 403
+    assert first.post("/api/operations/preview", data={"path": "/api/kb/clear"}).status_code == 403
+    denied = first.post("/api/db/mysql", data={"host": "unlisted.invalid", "url": "https://localhost"})
+    assert denied.status_code == 403

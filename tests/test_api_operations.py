@@ -60,6 +60,24 @@ def test_inspect_run_returns_report_and_pushes_to_dashboard(client, monkeypatch)
     assert pushed == [report]
 
 
+def test_unsaved_inspection_blocks_stale_diagnosis_until_next_success(client, monkeypatch) -> None:
+    pushed = []
+    monkeypatch.setattr(dashboard_manager, "push", pushed.append)
+    monkeypatch.setattr(server, "run_unified_inspection", lambda: server.UNSAVED_REPORT + "\nprivate data")
+    try:
+        response = client.post("/api/inspect/run")
+        assert response.status_code == 503 and "private data" not in response.text
+        assert not pushed
+        response = client.post("/api/v1/incidents/analyze", json={"use_latest_inspection": True})
+        assert response.status_code == 409
+        monkeypatch.setattr(server, "run_unified_inspection", lambda: "complete")
+        assert client.post("/api/inspect/run").status_code == 200
+        assert not server.latest_inspection_blocked.is_set()
+        assert pushed == ["complete"]
+    finally:
+        server.latest_inspection_blocked.clear()
+
+
 def test_inspect_scheduler_endpoints_cover_lifecycle(client, monkeypatch) -> None:
     scheduler = InspectionScheduler()
     monkeypatch.setattr(server, "scheduler", scheduler)
@@ -102,18 +120,20 @@ def test_inspect_history_reports_database_errors(client, monkeypatch) -> None:
 
     monkeypatch.setattr(server.db, "get_inspection_summary", boom)
 
-    assert client.get("/api/inspect/history").json() == {"error": "db unavailable"}
+    resp = client.get("/api/inspect/history")
+    assert resp.status_code == 503 and "db unavailable" not in resp.text
 
 
 def test_db_overview_returns_stats_and_reports_errors(client, monkeypatch) -> None:
     body = client.get("/api/db/overview").json()
-    assert "db_path" in body
+    assert "db_path" not in body and "inspection_records" in body
 
     def boom():
         raise RuntimeError("stats broken")
 
     monkeypatch.setattr(server.db, "get_db_stats", boom)
-    assert client.get("/api/db/overview").json() == {"error": "stats broken"}
+    resp = client.get("/api/db/overview")
+    assert resp.status_code == 503 and "stats broken" not in resp.text
 
 
 # ============ 仪表盘 API ============
@@ -223,7 +243,7 @@ def test_log_ocr_failure_is_reported(client, monkeypatch) -> None:
 
     body = client.post("/api/log/ocr", files={"file": ("a.png", b"x", "image/png")}).json()
 
-    assert body == {"text": "", "result": "OCR 识别失败: ocr engine missing"}
+    assert "截图识别失败" in body["detail"] and "ocr engine missing" not in str(body)
 
 
 def test_log_ocr_empty_result_asks_for_clearer_image(client, monkeypatch) -> None:
@@ -314,7 +334,11 @@ def test_database_tool_endpoints_build_config_text(client, monkeypatch) -> None:
         body = client.post(path, data=form).json()
 
         assert body == {"result": f"result-for-{attribute}"}
-        assert stub.payloads == [{"config_text": expected_config}]
+        import json
+
+        parsed = json.loads(stub.payloads[0]["config_text"])
+        assert parsed.pop("explicit") is True
+        assert " ".join(f"{k}={v}" for k, v in parsed.items()) == expected_config
 
 
 def test_database_tool_endpoints_apply_defaults(client, monkeypatch) -> None:
@@ -428,7 +452,8 @@ def test_config_save_stops_when_env_key_write_fails(client, monkeypatch) -> None
     assert file_writes == []
 
 
-def test_config_save_reports_config_file_failure(client, monkeypatch) -> None:
+def test_config_save_reports_config_file_failure(client, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(server, "_save_api_key_to_env", lambda key: True)
     monkeypatch.setattr(server.app_config, "update_file", lambda updates: False)
     monkeypatch.setattr(server, "_prewarm_kb", lambda: None)
@@ -487,3 +512,34 @@ def test_commands_endpoint_reports_missing_static_file(client, monkeypatch, tmp_
     assert body["categories"] == []
     assert body["commands"] == []
     assert "error" in body
+
+def test_config_failure_restores_original_env(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("OA_LLM_API_KEY", "old")
+    envfile = tmp_path / ".env"
+    envfile.write_text("OA_LLM_API_KEY=old\n", encoding="utf-8")
+    monkeypatch.setattr(server.app_config, "update_file", lambda updates: False)
+    assert server._persist_model_config({}, "new")
+    assert envfile.read_text(encoding="utf-8") == "OA_LLM_API_KEY=old\n"
+    assert os.environ["OA_LLM_API_KEY"] == "old"
+    assert server._save_api_key_to_env("abc\nOA_TEST=1") is False
+    monkeypatch.setenv("OA_LLM_API_KEY", "new")
+    assert server._persist_model_config({}, "new")
+    assert envfile.read_text(encoding="utf-8") == "OA_LLM_API_KEY=old\n"
+
+
+def test_read_only_config_and_missing_cloud_endpoint(client, monkeypatch) -> None:
+    monkeypatch.setenv("OA_CONFIG_READONLY", "1")
+    assert client.post("/api/config/save", data={"provider": "ollama"}).status_code == 403
+    monkeypatch.delenv("OA_CONFIG_READONLY")
+    assert client.post("/api/config/save", data={"provider": "qwen"}).status_code == 422
+
+
+def test_overlapping_inspection_rejected_without_execution(client) -> None:
+    with server._inspection_lock:
+        assert client.post("/api/inspect/run").status_code == 409
+    assert client.post("/api/inspect/start", data={"interval": 0}).status_code == 422
+    with server._reserve_chat("busy"), pytest.raises(server.HTTPException):
+        with server._reserve_chat("busy"):
+            pytest.fail("same conversation should be busy")
+    assert "busy" not in server._active_chats

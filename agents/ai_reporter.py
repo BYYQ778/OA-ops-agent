@@ -15,7 +15,8 @@ from typing import List, Dict
 
 from utils.config import config
 from utils.logger import get_logger
-from utils.prompt_safety import UNTRUSTED_DATA_GUARD
+from utils.prompt_safety import UNTRUSTED_DATA_GUARD, wrap_untrusted
+from utils.execution import measured, observe_usage
 
 logger = get_logger(__name__)
 
@@ -59,7 +60,7 @@ def generate_ai_report(inspection_results: List[Dict]) -> str:
         AI 生成的格式化分析报告
     """
     api_key = config.get("llm.api_key", "")
-    if not api_key:
+    if not api_key and config.get("llm.provider", "deepseek") != "ollama":
         return _fallback_report(inspection_results)
 
     try:
@@ -88,11 +89,11 @@ def generate_ai_report(inspection_results: List[Dict]) -> str:
             base_url=llm_base_url,
             model=llm_model,
             temperature=llm_temp,
-            max_tokens=llm_tokens,
+            max_tokens=llm_tokens, timeout=45, max_retries=0,
         )
 
         # 构建用户消息：把巡检数据喂给 LLM
-        data_text = _format_inspection_data(inspection_results)
+        data_text = wrap_untrusted(_format_inspection_data(inspection_results)[:12000], "巡检结果")
         user_message = f"""请分析以下服务器巡检数据，生成预警报告和改进策略。
 
 巡检时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
@@ -100,10 +101,14 @@ def generate_ai_report(inspection_results: List[Dict]) -> str:
 {data_text}"""
 
         from langchain_core.messages import SystemMessage, HumanMessage
-        response = llm.invoke([
-            SystemMessage(content=REPORT_SYSTEM_PROMPT),
-            HumanMessage(content=user_message),
-        ])
+        with measured("model", "report"):
+            response = llm.invoke([
+                SystemMessage(content=REPORT_SYSTEM_PROMPT),
+                HumanMessage(content=user_message),
+            ])
+            observe_usage(response)
+            if not isinstance(response.content, str) or not response.content.strip():
+                raise ValueError("模型未返回报告")
 
         # 拼接完整报告
         engine_name = f"{provider}/{llm_model}" if provider != "ollama" else f"Ollama/{llm_model} (本地离线)"

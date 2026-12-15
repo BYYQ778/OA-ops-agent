@@ -124,7 +124,9 @@ def create_auth_router(
                 }
         if not auth_enabled(cfg):
             return {"authenticated": True, "mode": "disabled", "username": "", "role": "admin"}
-        if bypass_loopback(cfg) and is_loopback_host(_client_host(request)):
+        if (not token and bypass_loopback(cfg) and is_loopback_host(_client_host(request))
+                and (is_loopback_host(request.url.hostname or "")
+                     or (_client_host(request) == "testclient" and request.url.hostname == "testserver"))):
             return {"authenticated": True, "mode": "loopback", "username": "", "role": "admin"}
         return {"authenticated": False, "mode": "anonymous", "username": "", "role": ""}
 

@@ -72,3 +72,13 @@ def test_inspection_status_is_available_without_running_inspection() -> None:
     assert response.status_code == 200
     assert response.json()["running"] is False
     assert response.json()["interval"] > 0
+
+def test_readiness_checks_storage_and_hides_validation_inputs(monkeypatch) -> None:
+    from utils.database import db
+
+    client = TestClient(create_app(enable_background_services=False))
+    assert client.get("/api/ready").status_code == 200
+    monkeypatch.setattr(db, "is_ready", lambda: False)
+    assert client.get("/api/ready").status_code == 503
+    bad = client.post("/api/inspect/start", data={"interval": "private-value"})
+    assert bad.status_code == 422 and "private-value" not in bad.text

@@ -390,11 +390,11 @@ def test_run_ssh_inspection_simulated_mode_returns_empty_result(monkeypatch):
     assert run_ssh_inspection() == {"success": True, "mode": "simulated", "results": [], "report": ""}
 
 
-def test_run_ssh_inspection_unknown_mode_defaults_to_simulated(monkeypatch):
+def test_run_ssh_inspection_unknown_mode_rejected(monkeypatch):
     _patch_config(monkeypatch, {"inspection.mode": "not-a-mode"})
     result = run_ssh_inspection()
-    assert result["success"] is True
-    assert result["mode"] == "simulated"
+    assert result["success"] is False
+    assert result["mode"] == "not-a-mode"
     assert result["results"] == []
 
 
@@ -408,7 +408,7 @@ def test_run_ssh_inspection_ssh_mode_without_hosts_fails(monkeypatch):
 
 def test_run_ssh_inspection_local_mode_delegates_to_local(monkeypatch):
     _patch_config(monkeypatch, {"inspection.mode": "local"})
-    monkeypatch.setattr(inspection_real, "LocalInspector", _FakeLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _FakeLocalInspector)
     result = run_ssh_inspection()
     assert result["success"] is True
     assert result["mode"] == "local"
@@ -418,7 +418,7 @@ def test_run_ssh_inspection_local_mode_delegates_to_local(monkeypatch):
 
 def test_run_ssh_inspection_auto_mode_without_hosts_uses_local(monkeypatch):
     _patch_config(monkeypatch, {"inspection.mode": "auto", "inspection.ssh_hosts": []})
-    monkeypatch.setattr(inspection_real, "LocalInspector", _FakeLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _FakeLocalInspector)
     assert run_ssh_inspection()["mode"] == "local"
 
 
@@ -458,7 +458,7 @@ def test_run_ssh_inspection_auto_mode_falls_back_to_local(monkeypatch):
         "inspection.ssh_hosts": [{"name": "OA服务器9", "host": "192.0.2.29"}],
     })
     monkeypatch.setattr(inspection_real, "RealInspector", _FailingRealInspector)
-    monkeypatch.setattr(inspection_real, "LocalInspector", _FakeLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _FakeLocalInspector)
     result = run_ssh_inspection()
     assert result["success"] is True
     assert result["mode"] == "local"
@@ -472,7 +472,7 @@ def test_run_ssh_inspection_auto_mode_fails_honestly_when_all_sources_fail(monke
         "inspection.ssh_hosts": [{"name": "OA服务器9", "host": "192.0.2.29"}],
     })
     monkeypatch.setattr(inspection_real, "RealInspector", _FailingRealInspector)
-    monkeypatch.setattr(inspection_real, "LocalInspector", _BrokenLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _BrokenLocalInspector)
     result = run_ssh_inspection()
     assert result["success"] is False
     assert result["mode"] == "auto"
@@ -481,7 +481,7 @@ def test_run_ssh_inspection_auto_mode_fails_honestly_when_all_sources_fail(monke
 
 
 def test_try_local_inspection_builds_report_from_results(monkeypatch):
-    monkeypatch.setattr(inspection_real, "LocalInspector", _FakeLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _FakeLocalInspector)
     result = _try_local_inspection()
     assert result["success"] is True
     assert result["mode"] == "local"
@@ -491,7 +491,7 @@ def test_try_local_inspection_builds_report_from_results(monkeypatch):
 
 
 def test_try_local_inspection_wraps_failure(monkeypatch):
-    monkeypatch.setattr(inspection_real, "LocalInspector", _BrokenLocalInspector)
+    monkeypatch.setattr(inspection_real, "_local_inspector", _BrokenLocalInspector)
     assert _try_local_inspection() == {"success": False, "mode": "local", "error": "本机检测不可用"}
 
 
@@ -616,7 +616,7 @@ def test_local_check_oa_service_with_java_process(monkeypatch):
     )
     _patch_run_cmd(monkeypatch, inspector, {"java.exe": tasklist_out})
     report = inspector.check_oa_service()
-    assert "  [正常] Java 进程运行中" in report
+    assert "Java 进程运行中，OA 可用性需独立验证" in report
     assert "  Java 进程数: 1" in report
     assert "  内存: 1,234,567 KB" in report
 
@@ -699,13 +699,15 @@ def test_local_check_memory_parse_failures_and_no_data(monkeypatch):
     assert inspector.check_memory() == "[oa-win-test] 内存检测: 无数据"
 
 
-def test_local_full_inspection_collects_five_checks(monkeypatch):
+def test_local_full_inspection_collects_six_checks(monkeypatch):
     inspector = _make_local_inspector()
-    for method_name in ["check_ports", "check_nginx", "check_oa_service", "check_disk", "check_memory"]:
-        monkeypatch.setattr(inspector, method_name, Mock(return_value=f"[正常] {method_name}"))
+    for method in ["check_ports", "check_nginx", "check_oa_service", "check_disk", "check_memory", "check_cpu"]:
+        monkeypatch.setattr(inspector, method, Mock(return_value=f"[正常] {method}"))
     results = inspector.run_full_inspection()
-    assert [r["check_type"] for r in results] == ["ports", "nginx", "oa", "disk", "memory"]
-    assert [r["check_type_cn"] for r in results] == ["端口检测", "Nginx服务", "OA应用服务", "磁盘使用", "内存使用"]
+    assert [r["check_type"] for r in results] == ["ports", "nginx", "oa", "disk", "memory", "cpu"]
+    assert [r["check_type_cn"] for r in results] == [
+        "端口检测", "Nginx服务", "OA应用服务", "磁盘使用", "内存使用", "CPU 使用",
+    ]
     assert all(r["target"] == "oa-win-test" and r["is_simulated"] is False for r in results)
     assert results[2]["result"] == "[正常] check_oa_service"
 
@@ -713,8 +715,18 @@ def test_local_full_inspection_collects_five_checks(monkeypatch):
 def test_local_full_inspection_isolates_method_failure(monkeypatch):
     inspector = _make_local_inspector()
     monkeypatch.setattr(inspector, "check_disk", Mock(side_effect=RuntimeError("wmic 缺失")))
-    for method_name in ["check_ports", "check_nginx", "check_oa_service", "check_memory"]:
+    for method_name in ["check_ports", "check_nginx", "check_oa_service", "check_memory", "check_cpu"]:
         monkeypatch.setattr(inspector, method_name, Mock(return_value="[正常] ok"))
     results = inspector.run_full_inspection()
-    assert len(results) == 5
+    assert len(results) == 6
     assert results[3]["result"] == "[错误] 磁盘使用 检测异常: wmic 缺失"
+
+
+def test_native_local_resources_are_in_range():
+    from utils import host_metrics
+
+    total, available = host_metrics.memory_bytes()
+    assert total > 0 and 0 <= available <= total
+    assert 0 <= host_metrics.cpu_percent() <= 100
+    disks = list(host_metrics.disk_percentages())
+    assert disks and all(0 <= used <= 100 for _, used in disks)

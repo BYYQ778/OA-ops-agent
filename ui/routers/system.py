@@ -4,7 +4,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+
+from utils.database import db
 
 
 def create_system_router(
@@ -23,8 +25,14 @@ def create_system_router(
             "kb_error": kb_status.get("error"),
         }
 
+    @router.get("/api/ready")
+    def ready() -> dict[str, str]:
+        if not db.is_ready():
+            raise HTTPException(503, "数据库不可用")
+        return {"status": "ready", "kb_state": str(get_kb_status().get("state", "loading"))}
+
     @router.get("/api/dev/version")
-    async def dev_version() -> dict[str, float | str]:
+    def dev_version() -> dict[str, float | str]:
         latest = 0.0
         for subdirectory in ("templates", "static"):
             root = base_dir / subdirectory

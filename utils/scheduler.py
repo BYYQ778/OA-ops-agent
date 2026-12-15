@@ -67,6 +67,8 @@ class InspectionScheduler:
                 logger.warning("巡检调度器已在运行中，请勿重复启动")
                 return False
 
+            if not 5 <= interval <= 86400:
+                return False
             self._interval = interval
 
             # 如果调度器未运行则启动

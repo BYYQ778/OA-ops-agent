@@ -28,7 +28,7 @@ from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_openai import ChatOpenAI
 from langchain_core.documents import Document
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from utils.doc_parser import parse_document, parse_pdf_pages, split_text
 from utils.chunking import Chunk, split_semantic, split_semantic_pages
@@ -44,6 +44,8 @@ from utils.config import get_app_root
 from utils.logger import get_logger
 from utils.prompt_safety import UNTRUSTED_DATA_GUARD, wrap_untrusted
 from utils.database import db
+from utils.execution import measured, observe_usage
+from utils.metrics import metrics
 
 logger = get_logger(__name__)
 
@@ -53,7 +55,7 @@ if "HF_ENDPOINT" not in os.environ:
 
 # ========== 路径配置 ==========
 BASE_DIR = get_app_root()
-CHROMA_DB_DIR = os.path.join(BASE_DIR, "data", "chroma_db")
+CHROMA_DB_DIR = os.path.join(os.environ.get("OA_DATA_DIR") or os.path.join(BASE_DIR, "data"), "chroma_db")
 os.makedirs(CHROMA_DB_DIR, exist_ok=True)
 
 # ========== 嵌入模型配置 ==========
@@ -85,8 +87,8 @@ class RouterDecision(BaseModel):
     """Agentic 路由决策（Pydantic 结构化输出，替代 NEXT_ACTION 字符串解析）。"""
 
     action: Literal["search_kb", "search_kg", "explore_graph", "answer"]
-    query: str = ""
-    reasoning: str = ""
+    query: str = Field("", max_length=512)
+    reasoning: str = Field("", max_length=1024)
 
 
 # ========== 文档分块配置 ==========
@@ -181,6 +183,7 @@ class KnowledgeBaseAgent:
             base_url=llm_base_url,
             model=llm_model,
             temperature=0.1,    # 极低温度确保回答严格依据上下文
+            timeout=60, max_retries=1,
             max_tokens=2048,
         )
 
@@ -216,7 +219,9 @@ class KnowledgeBaseAgent:
             from utils.config import config as app_config
 
             storage_dir = app_config.get("knowledge_base.kg.storage_dir", "data/knowledge_graph")
-            if storage_dir and not os.path.isabs(storage_dir):
+            if os.environ.get("OA_DATA_DIR"):
+                storage_dir = os.path.join(os.environ["OA_DATA_DIR"], "knowledge_graph")
+            elif storage_dir and not os.path.isabs(storage_dir):
                 storage_dir = os.path.join(BASE_DIR, storage_dir)
             provider = app_config.get("llm.provider", "ollama")
 
@@ -318,11 +323,16 @@ class KnowledgeBaseAgent:
             reasoning_steps: int
             next_action: str
             final_answer: str
+            history: str
+            _tool_input: str
+            visited: list
 
         # ---- Router Node ----
         def router_node(state: dict) -> dict:
             step = state.get("reasoning_steps", 0) + 1
-            max_steps = self._get_agentic_config("max_reasoning_steps", 5)
+            max_steps = min(8, max(1, int(self._get_agentic_config("max_reasoning_steps", 5))))
+            if state.get("kb_context") and not has_kg:
+                return {"next_action": "answer", "reasoning_steps": step}
 
             if step > max_steps:
                 return {"next_action": "answer", "reasoning_steps": step}
@@ -342,22 +352,30 @@ class KnowledgeBaseAgent:
 
 当前步骤: {step}/{max_steps}
 已获取的信息:
-{context_summary if context_summary else '（暂无，这是第一步）'}
+{wrap_untrusted(context_summary, "检索摘要")}
+{wrap_untrusted(state.get("history", "")[-1200:], "对话历史")}
 
 可用工具: {tool_list}
 
 基于当前信息，决定下一步。如果已有足够信息回答用户，选择 answer。"""
 
             try:
-                action, tool_input = kb._router_decide(router_msg, has_kg)
+                with measured("model", "router"):
+                    action, tool_input = kb._router_decide(router_msg, has_kg)
             except Exception as e:
                 logger.warning(f"Router 决策失败: {e}")
                 action, tool_input = "search_kb", ""
 
             if not tool_input:
                 tool_input = state["question"]
+            signature = (action, " ".join(tool_input.casefold().split()))
+            visited = state.get("visited", [])
+            if action != "answer" and signature in visited:
+                metrics.inc("oa_agent_repeat_stops_total")
+                return {"next_action": "answer", "reasoning_steps": step}
 
             return {
+                "visited": [*visited, signature],
                 "messages": state.get("messages", []) + [
                     {"role": "assistant", "content": f"[router] action={action}"}
                 ],
@@ -369,7 +387,10 @@ class KnowledgeBaseAgent:
         # ---- search_kb Node ----
         def search_kb_node(state: dict) -> dict:
             query = state.get("_tool_input", state["question"])
-            ctx = kb._retrieve_context(query)
+            result = kb._retrieve(query)
+            if not result or result.refused or not result.hits:
+                return {"_tool_input": ""}
+            ctx = format_citations(result.hits)
             existing = state.get("kb_context", "")
             return {"kb_context": (existing + "\n\n" + ctx).strip(), "_tool_input": ""}
 
@@ -403,8 +424,11 @@ class KnowledgeBaseAgent:
 
         # ---- Answer Node ----
         def answer_node(state: dict, writer: StreamWriter) -> dict:
-            kb_ctx = state.get("kb_context", "")
-            kg_ctx = state.get("kg_context", "")
+            kb_ctx = state.get("kb_context", "")[:12000]
+            kg_ctx = state.get("kg_context", "")[:3000]
+            if not kb_ctx:
+                writer({"token": DEFAULT_REFUSE_MESSAGE})
+                return {"final_answer": DEFAULT_REFUSE_MESSAGE}
 
             answer_prompt = f"""基于以下检索到的信息回答用户问题。
 
@@ -413,6 +437,9 @@ class KnowledgeBaseAgent:
 
 ## 知识图谱信息
 {wrap_untrusted(kg_ctx, '知识图谱信息')}
+
+## 对话历史
+{wrap_untrusted(state.get('history', '')[-4000:], '对话历史')}
 
 ## 用户问题
 {state['question']}
@@ -425,8 +452,8 @@ class KnowledgeBaseAgent:
             answer = ""
             try:
                 # 流式生成：writer 把 token 推给 stream_mode="custom" 的消费者
-                for chunk in kb.llm.stream([
-                    {"role": "system", "content": "你是一个 OA 运维知识库助手。严格基于提供的检索信息回答，禁止编造；引用使用《文档名》格式，资料不足时按回答要求明确拒答。"},
+                for chunk in kb._answer_chunks([
+                    {"role": "system", "content": "你是一个 OA 运维知识库助手。严格基于提供的检索信息回答，禁止编造；引用使用《文档名》格式，资料不足时按回答要求明确拒答。" + UNTRUSTED_DATA_GUARD},
                     {"role": "user", "content": answer_prompt},
                 ]):
                     token = ""
@@ -441,8 +468,12 @@ class KnowledgeBaseAgent:
                     if token:
                         answer += token
                         writer({"token": token})
+                if not answer.strip():
+                    raise ValueError("模型未返回内容")
             except Exception as e:
-                logger.warning(f"Answer LLM 流式调用失败: {e}")
+                logger.warning("回答生成中断 type=%s", type(e).__name__)
+                if answer:
+                    raise RuntimeError("回答未完成") from None
                 answer = f"[检索模式] 以下是与您问题相关的内容（LLM 暂不可用）：\n\n{kb_ctx}\n\n{kg_ctx}"
                 writer({"token": answer})
 
@@ -484,6 +515,12 @@ class KnowledgeBaseAgent:
         self.agentic_graph = builder.compile()
         logger.info(f"Agentic RAG (LangGraph ReAct) 已就绪" + (" (含 KG)" if has_kg else " (仅向量检索)"))
 
+    def _answer_chunks(self, messages):
+        with measured("model", "answer"):
+            for chunk in self.llm.stream(messages):
+                observe_usage(chunk)
+                yield chunk
+
     def _router_invoke(self, messages: list):
         """路由 LLM 调用：结构化输出优先，失败回退文本 JSON 解析。
 
@@ -505,6 +542,7 @@ class KnowledgeBaseAgent:
                 logger.info(f"路由结构化输出不可用，改用文本 JSON 解析: {e}")
         try:
             resp = self.llm.invoke(messages)
+            observe_usage(resp)
         except Exception as e:
             logger.warning(f"Router LLM 调用失败: {e}")
             return None, ""
@@ -529,6 +567,8 @@ class KnowledgeBaseAgent:
         """读取 agentic_rag 配置项。"""
         try:
             from utils.config import config as app_config
+            if key.startswith("chat_"):
+                return app_config.get(f"knowledge_base.{key}", default)
             return app_config.get(f"knowledge_base.agentic_rag.{key}", default)
         except Exception:
             return default
@@ -569,7 +609,8 @@ class KnowledgeBaseAgent:
         if self.retriever is None:
             return None
         try:
-            return self.retriever.retrieve(query, top_k=top_k)
+            with measured("tool", "retrieve"):
+                return self.retriever.retrieve(query, top_k=top_k)
         except Exception as e:
             logger.warning(f"混合检索失败，降级旧检索: {e}")
             return None
@@ -843,16 +884,14 @@ class KnowledgeBaseAgent:
         if not message.strip():
             return "[提示] 请输入您想咨询的运维问题。"
 
-        # 懒加载：内存没有则从数据库恢复该对话
-        if conversation_id not in self.conversations:
-            self.conversations[conversation_id] = self._load_conversation_from_db(conversation_id)
-        history = self.conversations[conversation_id]
+        # SQLite is authoritative. Avoid unbounded per-client caches and stale deleted histories.
+        history = self._load_conversation_from_db(conversation_id)
 
         # 新会话自动建号并生成标题（取首条用户消息）
         if not history:
             self._ensure_conversation_row(conversation_id, message)
 
-        logger.info(f"对话 [{conversation_id}] 第 {len(history)//2 + 1} 轮: {message[:50]}...")
+        logger.info("多轮对话 history=%d chars=%d", len(history), len(message))
 
         # 构建对话上下文
         memory_turns = self._get_agentic_config("chat_max_turns", 10)
@@ -868,55 +907,21 @@ class KnowledgeBaseAgent:
         else:
             answer = self._query_legacy(message, chat_history=chat_context)
 
-        # 保存到内存历史
-        history.append({"role": "user", "content": message})
-        history.append({"role": "assistant", "content": answer})
-
-        # 持久化到 SQLite（每条消息落库，重启不丢）
-        try:
-            db.save_message(conversation_id, "user", message)
-            db.save_message(conversation_id, "assistant", answer)
-        except Exception as e:
-            logger.warning(f"对话历史持久化失败: {e}")
-
-        # 限制内存历史长度（最多保留 30 轮 = 60 条消息；数据库保留全量）
-        max_messages = self._get_agentic_config("chat_max_history", 30) * 2
-        if len(history) > max_messages:
-            self.conversations[conversation_id] = history[-max_messages:]
-
+        db.save_turn(conversation_id, message, answer)
         return answer
 
     def _ensure_conversation_row(self, conversation_id: str, first_message: str):
-        """确保 conversations 表存在该会话；新会话自动生成标题（首条用户消息截断）。"""
-        title = (first_message.strip() or "新对话")[:20]
-        try:
-            db.create_conversation(title, conversation_id=conversation_id)
-        except Exception:
-            pass  # 已存在
-        # 若会话还没有任何消息且标题仍是默认值，则用首条用户消息更新标题
-        try:
-            if not db.get_conversation_messages(conversation_id, limit=1):
-                convs = db.list_conversations(limit=200)
-                cur = next((c for c in convs if c["id"] == conversation_id), None)
-                if cur and cur.get("title", "").strip() in ("", "新对话"):
-                    db.rename_conversation(conversation_id, title)
-        except Exception:
-            pass
+        db.ensure_conversation(conversation_id, (first_message.strip() or "新对话")[:20])
 
     def _load_conversation_from_db(self, conversation_id: str) -> List[Dict]:
-        """从数据库恢复对话历史（按内存上限截取，供 LLM 上下文使用）。"""
-        rows = db.get_conversation_messages(conversation_id)
-        max_messages = self._get_agentic_config("chat_max_history", 30) * 2
-        recent = rows[-max_messages:]
-        return [{"role": r["role"], "content": r["content"]} for r in recent]
+        n = max(1, min(100, self._get_agentic_config("chat_max_history", 30)))
+        rows = db.get_conversation_messages(conversation_id, limit=n * 2)
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
 
     def clear_conversation(self, conversation_id: str = "default"):
         """清除指定对话（内存 + 数据库）。"""
         self.conversations.pop(conversation_id, None)
-        try:
-            db.delete_conversation(conversation_id)
-        except Exception as e:
-            logger.warning(f"删除对话失败: {e}")
+        db.delete_conversation(conversation_id)
 
     def get_conversation(self, conversation_id: str = "default") -> List[Dict]:
         """获取对话历史（优先从数据库读全量，内存仅作缓存）。"""
@@ -970,7 +975,7 @@ class KnowledgeBaseAgent:
         if not question.strip():
             return "[提示] 请输入您想咨询的运维问题。"
 
-        logger.info(f"问答: {question[:50]}...")
+        logger.info("单轮问答 chars=%d", len(question))
 
         if self.agentic_graph is not None:
             return self._query_agentic(question)
@@ -978,60 +983,14 @@ class KnowledgeBaseAgent:
         return self._query_legacy(question)
 
     def _query_agentic(self, question: str, chat_history: str = "") -> str:
-        """LangGraph ReAct Agent 多步推理问答。"""
-        pre = self._retrieve(question)
-        if pre is not None and pre.refused:
-            return pre.refuse_message or DEFAULT_REFUSE_MESSAGE
-        try:
-            # 将对话历史注入到初始消息
-            initial_messages = []
-            if chat_history:
-                initial_messages.append({
-                    "role": "user",
-                    "content": f"{wrap_untrusted(chat_history, '对话历史')}\n\n## 当前问题\n{question}"
-                })
-                # 把历史当上下文给 router，但把原始问题保留给检索
-                effective_question = question
-            else:
-                effective_question = question
-
-            result = self.agentic_graph.invoke({
-                "messages": initial_messages,
-                "question": effective_question,
-                "kb_context": "",
-                "kg_context": "",
-                "reasoning_steps": 0,
-                "next_action": "search_kb",
-                "final_answer": "",
-            })
-            answer = result.get("final_answer", "")
-            if answer:
-                return answer
-            # 回退：从 messages 中提取最后一条
-            messages = result.get("messages", [])
-            if messages:
-                return messages[-1].get("content", "问答处理异常，请重试")
-            return "问答处理异常，请重试"
-
-        except Exception as e:
-            logger.warning(f"Agentic RAG 异常，降级到检索模式: {e}")
-            context = self._retrieve_context(question)
-            if self.kg_store:
-                try:
-                    kg_ctx = self.kg_store.to_context_string(question)
-                    context = context + "\n\n[知识图谱]\n" + kg_ctx
-                except Exception:
-                    pass
-            return (
-                f"[检索降级模式] 以下是与您问题相关的知识库内容：\n\n"
-                f"{context}"
-            )
+        """Use the same validated evidence and failure policy as the streaming endpoint."""
+        return "".join(self._stream_agentic(question, chat_history))
 
     def _query_legacy(self, question: str, chat_history: str = "") -> str:
         """简单 RAG 问答（v2.x 兼容）。"""
         pre = self._retrieve(question)
-        if pre is not None and pre.refused:
-            return pre.refuse_message or DEFAULT_REFUSE_MESSAGE
+        if pre is None or pre.refused or not pre.hits:
+            return (pre and pre.refuse_message) or DEFAULT_REFUSE_MESSAGE
         prompt = question
         if chat_history:
             prompt = f"{wrap_untrusted(chat_history, '对话历史')}\n\n## 当前问题\n{question}"
@@ -1041,7 +1000,7 @@ class KnowledgeBaseAgent:
                 "messages": [
                     {"role": "user", "content": prompt}
                 ]
-            })
+            }, config={"recursion_limit": 10})
             messages = result.get("messages", [])
             return messages[-1].content if messages else "问答处理异常，请重试"
         except Exception as e:
@@ -1052,77 +1011,44 @@ class KnowledgeBaseAgent:
                 f"{context}"
             )
     def _chat_stream(self, message: str, chat_context: str, conversation_id: str, history: List[Dict]):
-        """生成器：流式产出回答，结束时持久化对话（用户消息先落库，生成失败也不丢）。"""
-        # 用户消息先持久化
-        try:
-            db.save_message(conversation_id, "user", message)
-        except Exception as e:
-            logger.warning(f"对话历史持久化失败: {e}")
-        history.append({"role": "user", "content": message})
-
-        if self.agentic_graph is not None:
-            gen = self._stream_agentic(message, chat_history=chat_context)
-        else:
-            gen = self._stream_legacy(message, chat_history=chat_context)
-
-        answer = ""
-        for chunk in gen:
-            answer += chunk
+        """Persist only complete turns, never an interrupted partial model answer."""
+        stream = self._stream_agentic if self.agentic_graph is not None else self._stream_legacy
+        parts = []
+        for chunk in stream(message, chat_history=chat_context):
+            parts.append(chunk)
             yield chunk
-
-        # 助手回答持久化
-        history.append({"role": "assistant", "content": answer})
-        try:
-            db.save_message(conversation_id, "assistant", answer)
-        except Exception as e:
-            logger.warning(f"对话历史持久化失败: {e}")
-
-        # 限制内存历史长度（数据库保留全量）
-        max_messages = self._get_agentic_config("chat_max_history", 30) * 2
-        if len(history) > max_messages:
-            self.conversations[conversation_id] = history[-max_messages:]
+        if parts:
+            db.save_turn(conversation_id, message, "".join(parts))
 
     def _stream_agentic(self, question: str, chat_history: str = ""):
-        """生成器：流式产出 Agentic RAG 最终回答的 token（stream_mode='custom'）。"""
         pre = self._retrieve(question)
-        if pre is not None and pre.refused:
+        if pre is None:
+            yield "[检索失败] 暂时无法获取可靠证据，请检查知识库状态。"
+            return
+        if pre.refused or not pre.hits:
+            metrics.inc("oa_agent_refusals_total")
             yield pre.refuse_message or DEFAULT_REFUSE_MESSAGE
             return
+        evidence = format_citations(pre.hits)[:12000]
+        state = {
+            "question": question, "history": chat_history[-4000:], "messages": [],
+            "kb_context": evidence, "kg_context": "", "reasoning_steps": 0,
+            "visited": [("search_kb", " ".join(question.casefold().split()))],
+        }
+        emitted = False
         try:
-            initial_messages = []
-            if chat_history:
-                initial_messages.append({
-                    "role": "user",
-                    "content": f"{wrap_untrusted(chat_history, '对话历史')}\n\n## 当前问题\n{question}"
-                })
-            input_state = {
-                "messages": initial_messages,
-                "question": question,
-                "kb_context": "",
-                "kg_context": "",
-                "reasoning_steps": 0,
-                "next_action": "search_kb",
-                "final_answer": "",
-            }
-            full = ""
-            for event in self.agentic_graph.stream(input_state, stream_mode="custom"):
+            for event in self.agentic_graph.stream(state, stream_mode="custom", config={"recursion_limit": 22}):
                 token = (event or {}).get("token", "")
                 if token:
-                    full += token
+                    emitted = True
                     yield token
-            if not full:
-                # 流式未产出（极端情况），退回一次性生成
-                yield self._query_agentic(question, chat_history=chat_history)
-        except Exception as e:
-            logger.warning(f"Agentic RAG 流式异常，降级到检索模式: {e}")
-            context = self._retrieve_context(question)
-            if self.kg_store:
-                try:
-                    kg_ctx = self.kg_store.to_context_string(question)
-                    context = context + "\n\n[知识图谱]\n" + kg_ctx
-                except Exception:
-                    pass
-            yield f"[检索降级模式] 以下是与您问题相关的知识库内容：\n\n{context}"
+            if emitted:
+                return
+        except Exception as exc:
+            logger.warning("Agent 执行异常 type=%s", type(exc).__name__)
+            if emitted:
+                raise
+        yield "[检索降级模式] 回答服务不可用，以下为检索原文：\n\n" + evidence
 
     def _stream_legacy(self, question: str, chat_history: str = ""):
         """简单 RAG 问答（一次性产出，兼容非流式后端）。"""

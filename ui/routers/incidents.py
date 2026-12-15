@@ -11,14 +11,17 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from agents.incident_agent import analyze_incident
 from agents.incident_kb import RetrievalKbAdapter
+from ui.operations import latest_inspection_blocked, owner
 from utils.database import db
+from utils.execution import measured, observe_usage
 from utils.metrics import metrics
+from utils.prompt_safety import UNTRUSTED_DATA_GUARD
 from utils.tracing import span as tracing_span
 
 #: 评测结果目录（源码运行 = 仓库 evals/results；冻结版缺失 → available=false）
@@ -28,9 +31,9 @@ RESULTS_DIR = Path(__file__).resolve().parents[2] / "evals" / "results"
 class IncidentAnalyzeRequest(BaseModel):
     """POST /api/v1/incidents/analyze 请求体。"""
 
-    log_text: str = ""
-    inspection_results: List[Dict[str, Any]] = Field(default_factory=list)
-    alerts: List[Dict[str, Any]] = Field(default_factory=list)
+    log_text: str = Field("", max_length=250000)
+    inspection_results: List[Dict[str, Any]] = Field(default_factory=list, max_length=128)
+    alerts: List[Dict[str, Any]] = Field(default_factory=list, max_length=128)
     use_latest_inspection: bool = False
     service: str = ""
     host: str = ""
@@ -40,16 +43,18 @@ class IncidentAnalyzeRequest(BaseModel):
 class RagQueryRequest(BaseModel):
     """POST /api/v1/rag/query 请求体。"""
 
-    question: str
+    question: str = Field(min_length=1, max_length=8000)
     top_k: int = 5
 
 
-def _latest_inspection_results(limit: int = 8) -> List[Dict[str, Any]]:
+def _latest_inspection_results(limit: int = 64) -> List[Dict[str, Any]]:
     """取最近一次巡检的记录（「一键根因分析」免于重复粘贴数据）。"""
+    if latest_inspection_blocked.is_set():
+        raise HTTPException(409, "最近一次巡检仍在执行或未成功保存，请在巡检完成后重试")
     try:
-        rows = db.get_inspection_history(days=1) or []
-    except Exception:  # noqa: BLE001 - 巡检数据缺失不阻断诊断
-        return []
+        rows = db.latest_real_batch(limit=limit)
+    except Exception:
+        raise HTTPException(503, "无法读取最近巡检记录") from None
     return [dict(row) for row in rows][:limit]
 
 
@@ -60,7 +65,10 @@ def _build_llm_narrator(kb_agent: Any) -> Optional[Callable[[str], str]]:
         return None
 
     def narrator(prompt: str) -> str:
-        response = llm.invoke(prompt)
+        with measured("model", "incident"):
+            response = llm.invoke([{"role": "system", "content": UNTRUSTED_DATA_GUARD},
+                                   {"role": "user", "content": prompt}])
+            observe_usage(response)
         return str(getattr(response, "content", response))
 
     return narrator
@@ -71,11 +79,13 @@ def create_incidents_router(kb_agent_factory: Optional[Callable[[], Any]] = None
     router = APIRouter(prefix="/api/v1")
 
     @router.post("/incidents/analyze")
-    def analyze_incident_endpoint(payload: IncidentAnalyzeRequest) -> Dict[str, Any]:
+    def analyze_incident_endpoint(payload: IncidentAnalyzeRequest, request: Request) -> Dict[str, Any]:
         """一键根因分析（只读）：产出报告并落库；可选 LLM 叙述（失败自动降级）。"""
-        inspection = list(payload.inspection_results)
+        inspection = [item for item in payload.inspection_results if not item.get("is_simulated")]
         if payload.use_latest_inspection and not inspection:
             inspection = _latest_inspection_results()
+            if not inspection and not (payload.log_text.strip() or payload.alerts):
+                raise HTTPException(409, "没有可供诊断的近期真实巡检，请先执行巡检")
 
         kb_agent = kb_agent_factory() if kb_agent_factory is not None else None
         retriever = None
@@ -100,7 +110,7 @@ def create_incidents_router(kb_agent_factory: Optional[Callable[[], Any]] = None
             report.meta["llm_note"] = "LLM 叙述不可用（未配置或知识库引擎未就绪），已返回确定性报告"
 
         record = report.model_dump(mode="json")
-        db.save_incident(record, service=payload.service, host=payload.host, source="api")
+        db.save_incident(record, service=payload.service, host=payload.host, source="api", owner=owner(request))
 
         metrics.inc("oa_incidents_analyze_total")
         if record["status"] == "ok":
@@ -110,15 +120,15 @@ def create_incidents_router(kb_agent_factory: Optional[Callable[[], Any]] = None
         return {"saved": True, "report": record}
 
     @router.get("/incidents")
-    def list_incidents_endpoint(limit: int = 50) -> Dict[str, Any]:
+    def list_incidents_endpoint(request: Request, limit: int = 50) -> Dict[str, Any]:
         """诊断记录摘要列表。"""
         bounded = max(1, min(int(limit), 200))
-        return {"items": db.list_incidents(limit=bounded)}
+        return {"items": db.list_incidents(limit=bounded, owner=owner(request))}
 
     @router.get("/incidents/{incident_id}")
-    def get_incident_endpoint(incident_id: str) -> Dict[str, Any]:
+    def get_incident_endpoint(incident_id: str, request: Request) -> Dict[str, Any]:
         """按编号取诊断报告（含完整 report/events JSON）。"""
-        record = db.get_incident(incident_id)
+        record = db.get_incident(incident_id, owner=owner(request))
         if record is None:
             raise HTTPException(status_code=404, detail="诊断记录不存在")
         return record

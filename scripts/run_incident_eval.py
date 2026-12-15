@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     pipeline = HybridPipeline(args.index_dir, retrieval_config=config)
     chunk_count = pipeline.build_index(args.corpus)
     build_seconds = round(time.time() - started, 1)
-    print(f"[索引] {chunk_count} 块，用时 {build_seconds}s（{args.index_dir}）")
+    print(f"[索引] {chunk_count} 块，用时 {build_seconds}s（{pipeline.build_dir}）")
 
     adapter = RetrievalKbAdapter(pipeline.retriever, top_k=args.k)
     cases = load_incident_cases(args.cases)

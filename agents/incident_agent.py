@@ -298,8 +298,9 @@ def _narrative_prompt(candidates: Sequence[CandidateCause], evidence: Sequence[E
     for candidate in candidates:
         lines.append(f"- 候选：{candidate.title}（置信度 {candidate.score:.2f}）")
     lines.append("证据：")
+    from utils.prompt_safety import wrap_untrusted
     for item in evidence[:10]:
-        lines.append(f"- [{item.kind.value}] {item.content}")
+        lines.append(f"- [{item.kind.value}] {wrap_untrusted(item.content, '证据')}")
     lines.append("")
     lines.append("请输出不超过 150 字的诊断叙述，并明确指出证据不足之处（如有）。")
     return "\n".join(lines)
@@ -470,7 +471,7 @@ def analyze_incident(
             meta["llm_narrative"] = narrative[:2000]
             meta["llm_used"] = True
         except Exception as exc:  # noqa: BLE001 - LLM 失败不影响确定性报告
-            meta["llm_error"] = str(exc)[:200]
+            meta["llm_error"] = type(exc).__name__
             meta["llm_used"] = False
             meta["degraded"] = True
 

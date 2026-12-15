@@ -7,31 +7,43 @@ OA运维助手 — FastAPI Web 服务端
 
 import os
 import sys
+import json
+import re
+import yaml
+import tempfile
+import uuid
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import APIRouter, FastAPI, Request, Form, UploadFile, File
+from fastapi.exceptions import RequestValidationError
+from fastapi import Depends, Query, HTTPException, APIRouter, FastAPI, Request, Form, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import uvicorn
 
-from agents.inspection_agent import InspectionAgent, run_unified_inspection
+from agents.inspection_agent import UNSAVED_REPORT, InspectionAgent, run_unified_inspection
 from agents.log_analysis_agent import LogAnalysisAgent, analyze_log_content
 from agents.ssl_monitor import check_cert_expiry, batch_check_certs
 from agents.network_diag import ping_host, check_tcp_port, dns_resolve, traceroute_host, http_health_check
 from agents.db_inspector import check_mysql_status, check_redis_status, show_mysql_slow_queries, check_mssql_status, check_oracle_status
 from agents.security_audit import audit_ssh_config, check_failed_logins, audit_firewall_rules, check_listening_ports, audit_cron_jobs
 from utils.logger import get_logger
-from utils.config import config as app_config
+from utils.execution import invoke_read
+from utils.config import atomic_text, config as app_config
 from utils.database import db
 from utils.scheduler import InspectionScheduler
 from utils.dashboard import dashboard_manager
 from utils.metrics import init_default_metrics
 from utils.security import SecurityGateError, enforce_startup_security
 from utils.tracing import configure_tracing
+from ui.operations import (
+    check_diagnostic_scope, conversation_key, latest_inspection_blocked, owner, require_confirmation,
+    router as operations_router,
+)
 from ui.routers.auth import create_auth_router
 from ui.routers.incidents import create_incidents_router
 from ui.routers.system import create_system_router
@@ -40,7 +52,8 @@ from ui.middleware import AuthGateMiddleware, MetricsMiddleware, RequestContextM
 logger = get_logger(__name__)
 
 # ---- FastAPI App ----
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from starlette.concurrency import run_in_threadpool
 
 
 def _ensure_ollama_running() -> bool:
@@ -55,7 +68,7 @@ def _ensure_ollama_running() -> bool:
     import urllib.request as _urlreq
 
     base = app_config.get("llm.ollama.base_url", "http://localhost:11434/v1")
-    version_url = base.rstrip("/v1").rstrip("/") + "/api/version"
+    version_url = base.rstrip("/").removesuffix("/v1") + "/api/version"
     # 强制绕过系统代理（历史坑：代理会干扰 localhost 探测）
     _opener = _urlreq.build_opener(_urlreq.ProxyHandler({}))
 
@@ -121,11 +134,14 @@ async def _lifespan(app: FastAPI):
     if app_config.get("llm.provider", "ollama") == "ollama":
         _threading.Thread(target=_ensure_ollama_running, daemon=True, name="ollama-ensure").start()
     _prewarm_kb()
-    yield
+    try:
+        yield
+    finally:
+        scheduler.shutdown()
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-legacy_router = APIRouter()
+legacy_router = APIRouter(dependencies=[Depends(check_diagnostic_scope)])
 
 
 def create_app(
@@ -142,6 +158,13 @@ def create_app(
         enable_background_services = os.environ.get("OA_ENABLE_BACKGROUND_STARTUP", "1") != "0"
     application = FastAPI(title="OA 智能运维 Agent", version="3.0.1", lifespan=_lifespan)
     application.state.enable_background_services = enable_background_services
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # Never echo the submitted body, which may contain passwords or log excerpts.
+        fields = [str(e["loc"][-1]) for e in exc.errors()[:5] if e.get("loc")]
+        return JSONResponse({"detail": "请检查输入格式和范围", "fields": fields}, status_code=422)
+
     # 注意：starlette 的 add_middleware 后加的更外层；顺序 = 请求上下文 → 指标 → 认证门 → 路由
     application.add_middleware(AuthGateMiddleware)
     application.add_middleware(MetricsMiddleware)
@@ -153,10 +176,12 @@ def create_app(
     application.include_router(create_system_router(Path(BASE_DIR), lambda: _kb_state))
     application.include_router(auth_router_factory() if auth_router_factory is not None else create_auth_router())
     application.include_router(create_incidents_router(kb_agent_factory or (lambda: get_kb_agent())))
+    application.include_router(operations_router)
     application.include_router(legacy_router)
     return application
 
 
+ASSET_VERSION = str(max(p.stat().st_mtime_ns for p in (Path(BASE_DIR) / "static").glob("*.*")))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 # ---- 全局状态 ----
@@ -169,11 +194,11 @@ async def index(request: Request):
     mode = app_config.get("inspection.mode", "simulated")
     mode_label = {"ssh": "SSH远程", "local": "本机", "auto": "SSH优先", "simulated": "模拟"}.get(mode, mode)
     sched_status = f"调度器: {'运行中' if scheduler.is_running else '已停止'} | 模式: {mode_label}"
-    import time
     template = templates.get_template("index.html")
     html = template.render(
         version="3.0.1",
-        cache_buster=str(int(time.time())),
+        cache_buster=ASSET_VERSION,
+        inspection_mode=mode_label,
         scheduler_status=sched_status,
         is_running=scheduler.is_running,
     )
@@ -193,25 +218,40 @@ async def login_page(request: Request):
 # ============ 巡检 API ============
 
 def _inspect_with_dashboard():
+    if not _inspection_lock.acquire(blocking=False):
+        raise HTTPException(409, "已有巡检任务正在运行，请等待完成")
+    try:
+        return _execute_inspection()
+    finally:
+        _inspection_lock.release()
+
+
+def _execute_inspection():
     """执行巡检并将结果推送到仪表盘（调度器回调 + 手动巡检共用）"""
+    latest_inspection_blocked.set()
     result = run_unified_inspection()
+    if result.startswith(UNSAVED_REPORT):
+        raise HTTPException(503, UNSAVED_REPORT)
+    if result.startswith(("[错误]", "SSH 巡检失败")) or "OA系统巡检报告（SSH 连接失败）" in result:
+        raise HTTPException(503, result)
+    latest_inspection_blocked.clear()
     dashboard_manager.push(result)
     return result
 
 
 @legacy_router.post("/api/inspect/run")
-async def api_inspect():
+def api_inspect():
     result = _inspect_with_dashboard()
     return {"result": result}
 
 
 @legacy_router.post("/api/inspect/start")
-async def api_inspect_start(interval: int = Form(...)):
+def api_inspect_start(interval: int = Form(..., ge=5, le=86400)):
     ok = scheduler.start(task_func=_inspect_with_dashboard, interval=interval)
     return {"ok": ok, "msg": "已启动" if ok else "已在运行中"}
 
 @legacy_router.post("/api/inspect/stop")
-async def api_inspect_stop():
+def api_inspect_stop():
     ok = scheduler.stop()
     mode = app_config.get("inspection.mode", "simulated")
     mode_label = {"ssh": "SSH远程", "local": "本机", "auto": "SSH优先", "simulated": "模拟"}.get(mode, mode)
@@ -221,7 +261,7 @@ async def api_inspect_stop():
     }
 
 @legacy_router.post("/api/inspect/adjust")
-async def api_inspect_adjust(interval: int = Form(...)):
+def api_inspect_adjust(interval: int = Form(..., ge=5, le=86400)):
     ok = scheduler.adjust_interval(interval)
     return {"ok": ok, "msg": f"间隔已调整: {interval}秒" if ok else "巡检未运行"}
 
@@ -237,138 +277,162 @@ async def api_inspect_status():
     }
 
 @legacy_router.get("/api/inspect/history")
-async def api_inspect_history(days: int = 7):
+def api_inspect_history(days: int = Query(7, ge=1, le=365)):
     try:
         summary = db.get_inspection_summary(days)
         records = db.get_inspection_history(days=days, limit=20)
         return {"summary": summary, "records": records}
     except Exception as e:
-        return {"error": str(e)}
+        logger.warning("巡检历史不可用 type=%s", type(e).__name__)
+        raise HTTPException(503, "巡检历史暂时不可用") from None
 
 @legacy_router.get("/api/db/overview")
-async def api_db_overview():
+def api_db_overview():
     try:
-        return db.get_db_stats()
+        stats = db.get_db_stats()
+        stats.pop("db_path", None)
+        return stats
     except Exception as e:
-        return {"error": str(e)}
+        logger.warning("统计不可用 type=%s", type(e).__name__)
+        raise HTTPException(503, "数据库统计暂时不可用") from None
 
 
 # ============ 日志分析 API ============
 
 @legacy_router.post("/api/log/analyze")
-async def api_log_analyze(log_text: str = Form("")):
+def api_log_analyze(log_text: str = Form("", max_length=250000)):
     if not log_text.strip():
         return {"result": "请输入需要分析的日志内容"}
-    result = analyze_log_content.invoke({"log_text": log_text})
+    result = invoke_read("analyze_log_content", analyze_log_content, {"log_text": log_text})
     return {"result": result}
 
 
 @legacy_router.post("/api/log/ocr")
-async def api_log_ocr(file: UploadFile = File(...)):
+def api_log_ocr(file: UploadFile = File(...)):
     """上传截图 → OCR 识别 → 自动分析"""
     from utils.ocr import extract_text_from_bytes
 
-    content = await file.read()
+    content = file.file.read(8 * 1024 * 1024 + 1)
+    if len(content) > 8 * 1024 * 1024:
+        raise HTTPException(413, "截图不能超过 8 MiB")
     try:
         ocr_text = extract_text_from_bytes(content)
     except Exception as e:
-        return {"text": "", "result": f"OCR 识别失败: {str(e)}"}
+        logger.warning("OCR 识别失败 type=%s", type(e).__name__)
+        raise HTTPException(422, "截图识别失败，请检查图片格式与 OCR 依赖") from None
 
     if not ocr_text.strip():
         return {"text": "", "result": "OCR 未能识别到文字，请确认图片清晰度并重试"}
 
     # 将识别结果送入日志分析
-    analysis = analyze_log_content.invoke({"log_text": ocr_text})
+    analysis = invoke_read("analyze_log_content", analyze_log_content, {"log_text": ocr_text})
     return {"text": ocr_text, "result": analysis}
 
 
 # ============ SSL 证书 API ============
 
 @legacy_router.post("/api/ssl/check")
-async def api_ssl_check(domain: str = Form(...)):
-    result = check_cert_expiry.invoke({"domain": domain})
+def api_ssl_check(domain: str = Form(...)):
+    result = invoke_read("check_cert_expiry", check_cert_expiry, {"domain": domain})
     return {"result": result}
 
 @legacy_router.post("/api/ssl/batch")
-async def api_ssl_batch(domains: str = Form(...)):
-    result = batch_check_certs.invoke({"domains_text": domains})
+def api_ssl_batch(domains: str = Form(..., max_length=8192)):
+    if len(domains.splitlines()) > 32:
+        raise HTTPException(422, "单次最多检查 32 个域名")
+    result = invoke_read("batch_check_certs", batch_check_certs, {"domains_text": domains})
     return {"result": result}
 
 
 # ============ 网络诊断 API ============
 
 @legacy_router.post("/api/net/ping")
-async def api_ping(host: str = Form(...)):
-    return {"result": ping_host.invoke({"host": host})}
+def api_ping(host: str = Form(...)):
+    return {"result": invoke_read("ping_host", ping_host, {"host": host})}
 
 @legacy_router.post("/api/net/port")
-async def api_port(host_port: str = Form(...)):
-    return {"result": check_tcp_port.invoke({"host_port": host_port})}
+def api_port(host_port: str = Form(...)):
+    return {"result": invoke_read("check_tcp_port", check_tcp_port, {"host_port": host_port})}
 
 @legacy_router.post("/api/net/dns")
-async def api_dns(domain: str = Form(...)):
-    return {"result": dns_resolve.invoke({"domain": domain})}
+def api_dns(domain: str = Form(...)):
+    return {"result": invoke_read("dns_resolve", dns_resolve, {"domain": domain})}
 
 @legacy_router.post("/api/net/trace")
-async def api_trace(host: str = Form(...)):
-    return {"result": traceroute_host.invoke({"host": host})}
+def api_trace(host: str = Form(...)):
+    return {"result": invoke_read("traceroute_host", traceroute_host, {"host": host})}
 
 @legacy_router.post("/api/net/http")
-async def api_http(url: str = Form(...)):
-    return {"result": http_health_check.invoke({"url": url})}
+def api_http(url: str = Form(...)):
+    return {"result": invoke_read("http_health_check", http_health_check, {"url": url})}
 
 
 # ============ 数据库 API ============
 
+def _db_parameters(request: Request, host: str, port: int, **fields) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", host) or not 1 <= port <= 65535:
+        raise HTTPException(422, "数据库主机或端口无效")
+    for key in ("user", "service"):
+        if key in fields and not re.fullmatch(r"[\w.$#@-]{1,128}", fields[key]):
+            raise HTTPException(422, "数据库用户或服务名无效")
+    password = fields.get("password", "")
+    if len(password) > 512 or any(c in password for c in "\r\n\0"):
+        raise HTTPException(422, "数据库密码格式无效")
+    # Never reuse a server-side default credential for a caller-supplied target.
+    if owner(request) or host not in {"127.0.0.1", "localhost"} or any(c.isspace() for c in password):
+        return json.dumps({"host": host, "port": port, **fields, "explicit": True})
+    return f"host={host} port={port} " + " ".join(f"{k}={v}" for k, v in fields.items())
+
+
 @legacy_router.post("/api/db/mysql")
-async def api_mysql(host: str = Form("127.0.0.1"), port: int = Form(3306),
+def api_mysql(request: Request, host: str = Form("127.0.0.1"), port: int = Form(3306),
                     user: str = Form("root"), password: str = Form("")):
-    config_text = f"host={host} port={port} user={user} password={password}"
-    return {"result": check_mysql_status.invoke({"config_text": config_text})}
+    config_text = _db_parameters(request, host, port, user=user, password=password)
+    return {"result": invoke_read("check_mysql_status", check_mysql_status, {"config_text": config_text})}
 
 @legacy_router.post("/api/db/mysql/slow")
-async def api_mysql_slow(host: str = Form("127.0.0.1"), port: int = Form(3306),
+def api_mysql_slow(request: Request, host: str = Form("127.0.0.1"), port: int = Form(3306),
                          user: str = Form("root"), password: str = Form("")):
-    config_text = f"host={host} port={port} user={user} password={password} limit=20"
-    return {"result": show_mysql_slow_queries.invoke({"config_text": config_text})}
+    config_text = _db_parameters(request, host, port, user=user, password=password, limit=20)
+    return {"result": invoke_read("show_mysql_slow_queries", show_mysql_slow_queries, {"config_text": config_text})}
 
 @legacy_router.post("/api/db/redis")
-async def api_redis(host: str = Form("127.0.0.1"), port: int = Form(6379), password: str = Form("")):
-    config_text = f"host={host} port={port} password={password}"
-    return {"result": check_redis_status.invoke({"config_text": config_text})}
+def api_redis(request: Request, host: str = Form("127.0.0.1"), port: int = Form(6379), password: str = Form("")):
+    config_text = _db_parameters(request, host, port, password=password)
+    return {"result": invoke_read("check_redis_status", check_redis_status, {"config_text": config_text})}
 
 @legacy_router.post("/api/db/mssql")
-async def api_mssql(host: str = Form("127.0.0.1"), port: int = Form(1433),
+def api_mssql(request: Request, host: str = Form("127.0.0.1"), port: int = Form(1433),
                     user: str = Form("sa"), password: str = Form("")):
-    config_text = f"host={host} port={port} user={user} password={password}"
-    return {"result": check_mssql_status.invoke({"config_text": config_text})}
+    config_text = _db_parameters(request, host, port, user=user, password=password)
+    return {"result": invoke_read("check_mssql_status", check_mssql_status, {"config_text": config_text})}
 
 @legacy_router.post("/api/db/oracle")
-async def api_oracle(host: str = Form("127.0.0.1"), port: int = Form(1521),
+def api_oracle(request: Request, host: str = Form("127.0.0.1"), port: int = Form(1521),
                      user: str = Form("system"), password: str = Form(""), service: str = Form("orcl")):
-    config_text = f"host={host} port={port} user={user} password={password} service={service}"
-    return {"result": check_oracle_status.invoke({"config_text": config_text})}
+    config_text = _db_parameters(request, host, port, user=user, password=password, service=service)
+    return {"result": invoke_read("check_oracle_status", check_oracle_status, {"config_text": config_text})}
 
 
 # ============ 安全基线 API ============
 
 @legacy_router.post("/api/sec/ssh")
-async def api_sec_ssh(): return {"result": audit_ssh_config.invoke({})}
+def api_sec_ssh(): return {"result": invoke_read("audit_ssh_config", audit_ssh_config, {})}
 @legacy_router.post("/api/sec/login")
-async def api_sec_login(): return {"result": check_failed_logins.invoke({})}
+def api_sec_login(): return {"result": invoke_read("check_failed_logins", check_failed_logins, {})}
 @legacy_router.post("/api/sec/firewall")
-async def api_sec_fw(): return {"result": audit_firewall_rules.invoke({})}
+def api_sec_fw(): return {"result": invoke_read("audit_firewall_rules", audit_firewall_rules, {})}
 @legacy_router.post("/api/sec/ports")
-async def api_sec_ports(): return {"result": check_listening_ports.invoke({})}
+def api_sec_ports(): return {"result": invoke_read("check_listening_ports", check_listening_ports, {})}
 @legacy_router.post("/api/sec/cron")
-async def api_sec_cron(): return {"result": audit_cron_jobs.invoke({})}
+def api_sec_cron(): return {"result": invoke_read("audit_cron_jobs", audit_cron_jobs, {})}
 @legacy_router.post("/api/sec/all")
-async def api_sec_all():
+def api_sec_all():
     result = (
         "=" * 55 + "\n  全量安全基线审计报告\n" + "=" * 55 + "\n\n" +
-        audit_ssh_config.invoke({}) + "\n\n" + check_failed_logins.invoke({}) + "\n\n" +
-        audit_firewall_rules.invoke({}) + "\n\n" + check_listening_ports.invoke({}) + "\n\n" +
-        audit_cron_jobs.invoke({})
+        invoke_read("audit_ssh_config", audit_ssh_config, {}) + "\n\n" + invoke_read("check_failed_logins", check_failed_logins, {}) + "\n\n" +
+        invoke_read("audit_firewall_rules", audit_firewall_rules, {}) + "\n\n" + invoke_read("check_listening_ports", check_listening_ports, {}) + "\n\n" +
+        invoke_read("audit_cron_jobs", audit_cron_jobs, {})
     )
     return {"result": result}
 
@@ -421,7 +485,7 @@ async def api_dashboard_stream():
 
 
 @legacy_router.get("/api/dashboard/history")
-async def api_dashboard_history(minutes: int = 60):
+async def api_dashboard_history(minutes: int = Query(60, ge=1, le=1440)):
     """返回最近 N 分钟的时间序列数据，供趋势图表使用"""
     timeline = dashboard_manager.get_history(minutes)
     return {"timeline": timeline}
@@ -429,6 +493,8 @@ async def api_dashboard_history(minutes: int = 60):
 
 def _save_api_key_to_env(api_key: str) -> bool:
     """把 API Key 写入 .env 文件（不回写 config.yaml 明文），并注入当前进程环境。"""
+    if not api_key or any(c in api_key for c in "\r\n\0"):
+        return False
     try:
         from utils.config import PROJECT_ROOT
         env_file = os.path.join(PROJECT_ROOT, ".env")
@@ -436,16 +502,11 @@ def _save_api_key_to_env(api_key: str) -> bool:
         if os.path.exists(env_file):
             with open(env_file, "r", encoding="utf-8") as f:
                 lines = f.readlines()
-        found = False
-        for i, line in enumerate(lines):
-            if line.strip().startswith("OA_LLM_API_KEY="):
-                lines[i] = f"OA_LLM_API_KEY={api_key}\n"
-                found = True
-                break
-        if not found:
-            lines.append(f"OA_LLM_API_KEY={api_key}\n")
-        with open(env_file, "w", encoding="utf-8") as f:
-            f.writelines(lines)
+        other = [line for line in lines if line.partition("=")[0].strip() != "OA_LLM_API_KEY"]
+        content = "".join(other)
+        if content and not content.endswith("\n"):
+            content += "\n"
+        atomic_text(env_file, content + f"OA_LLM_API_KEY={api_key}\n")
         os.environ["OA_LLM_API_KEY"] = api_key  # 热切换立即生效
         logger.info("API Key 已写入 .env（config.yaml 保持占位符）")
         return True
@@ -455,8 +516,40 @@ def _save_api_key_to_env(api_key: str) -> bool:
 
 # ============ 系统配置 API ============
 
+def _persist_model_config(updates: dict, key: str) -> str:
+    from utils.config import PROJECT_ROOT
+    envfile = Path(PROJECT_ROOT) / ".env"
+    with _CONFIG_LOCK:
+        previous = os.environ.get("OA_LLM_API_KEY")
+        original = envfile.read_text(encoding="utf-8") if key and envfile.exists() else None
+        if key and not _save_api_key_to_env(key):
+            return "API Key 写入 .env 失败，未保存配置"
+        try:
+            if app_config.update_file(updates):
+                return ""
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+            logger.warning("模型配置更新失败")
+        if key:
+            if previous is None:
+                os.environ.pop("OA_LLM_API_KEY", None)
+            else:
+                os.environ["OA_LLM_API_KEY"] = previous
+            if original is None:
+                envfile.unlink(missing_ok=True)
+            else:
+                atomic_text(envfile, original)
+        return "配置文件写入失败，请检查 config.yaml 是否被占用"
+
+
+@legacy_router.get("/api/config/model")
+def api_model_info():
+    provider = app_config.get("llm.provider", "ollama")
+    prefix = "llm.ollama" if provider == "ollama" else "llm"
+    return {"provider": provider, "model": app_config.get(prefix + ".model", "")}
+
+
 @legacy_router.post("/api/config/save")
-async def api_config_save(
+def api_config_save(
     provider: str = Form(...),
     api_key: str = Form(""),
     base_url: str = Form(""),
@@ -466,28 +559,50 @@ async def api_config_save(
     保存 LLM 配置到 config.yaml 并热切换。
     provider: ollama / deepseek
     """
+    if os.getenv("OA_CONFIG_READONLY", "").lower() in {"1", "true", "yes"}:
+        raise HTTPException(403, "部署配置为只读，请由管理员在部署端更新")
     valid_providers = {"ollama", "deepseek", "qwen", "openai"}
     if provider not in valid_providers:
         return {"ok": False, "error": f"无效的 provider: {provider}，支持: {', '.join(valid_providers)}"}
 
+    if any(c in s for s in (model, api_key, base_url) for c in ("\r", "\n", "\0", "${")):
+        raise HTTPException(422, "配置包含非法字符")
+    if len(model) > 128 or len(api_key) > 1024 or len(base_url) > 512:
+        raise HTTPException(422, "配置值过长")
+    if provider != "ollama" and not base_url:
+        if provider == app_config.get("llm.provider"):
+            base_url = app_config.get("llm.base_url", "")
+        if not base_url and provider == "deepseek":
+            base_url = "https://api.deepseek.com/v1"
+        if not base_url:
+            raise HTTPException(422, "请提供该服务商的模型地址")
+    if provider in {"openai", "qwen"} and not model:
+        raise HTTPException(422, "请提供模型名称")
+    if base_url:
+        try:
+            url = urlsplit(base_url)
+            valid = (url.hostname and not url.username and not url.password and not url.query and not url.fragment
+                     and url.scheme in ({"http", "https"} if provider == "ollama" else {"https"})
+                     and (url.port is None or url.port > 0))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise HTTPException(422, "模型地址无效，云端需使用 HTTPS")
+        if provider != "ollama" and not api_key and base_url != app_config.get("llm.base_url"):
+            raise HTTPException(422, "更改模型地址时需重新提供密钥")
     # 构建要更新的配置项
     updates = {"llm.provider": provider}
 
     if provider == "ollama":
         updates["llm.ollama.model"] = model or "qwen3:8b"
         updates["llm.ollama.base_url"] = base_url or "http://localhost:11434/v1"
-        updates["llm.ollama.api_key"] = api_key or "ollama"
+        updates["llm.ollama.api_key"] = "ollama"
     else:
         updates["llm.model"] = model or "deepseek-chat"
-        updates["llm.base_url"] = base_url or "https://api.deepseek.com/v1"
-        if api_key:
-            # 安全：明文 Key 只写 .env，config.yaml 保持 ${OA_LLM_API_KEY:} 占位符
-            if not _save_api_key_to_env(api_key):
-                return {"ok": False, "error": "API Key 写入 .env 失败，未保存配置"}
-
-    # 持久化到 config.yaml
-    if not app_config.update_file(updates):
-        return {"ok": False, "error": "配置文件写入失败，请检查 config.yaml 是否被占用"}
+        updates["llm.base_url"] = base_url
+    error = _persist_model_config(updates, api_key if provider != "ollama" else "")
+    if error:
+        return {"ok": False, "error": error}
 
     # 热切换：重置知识库引擎状态，后台按新配置重新预热
     global _kb_agent, _kb_generation, _kb_init_generation
@@ -514,6 +629,25 @@ import threading as _threading
 
 _kb_agent = None
 _kb_lock = _threading.Lock()
+_CONFIG_LOCK = _threading.Lock()
+_inspection_lock = _threading.Lock()
+_active_chats: set[str] = set()
+_chat_lock = _threading.Lock()
+_batch_slots = _threading.BoundedSemaphore(2)
+
+
+@contextmanager
+def _reserve_chat(key):
+    with _chat_lock:
+        if key in _active_chats:
+            raise HTTPException(409, "当前对话仍在生成回答")
+        _active_chats.add(key)
+    try:
+        yield
+    finally:
+        with _chat_lock:
+            _active_chats.discard(key)
+
 _kb_generation = 0            # 热切换代数：用于丢弃按旧配置构建的过期实例
 _kb_init_generation = None    # 正在初始化的代数；None = 空闲
 _kb_state = {"state": "loading", "error": None}   # loading | ready | unavailable
@@ -597,7 +731,7 @@ def get_kb_agent():
         logger.error("知识库Agent初始化失败: %s", e)
         with _kb_lock:
             if gen == _kb_generation:
-                _kb_state.update(state="unavailable", error=str(e))
+                _kb_state.update(state="unavailable", error="模型加载失败，请检查依赖与服务日志")
         return None
     finally:
         with _kb_lock:
@@ -621,7 +755,7 @@ def _kb_not_ready():
     return "loading", "知识库引擎正在初始化（首次加载嵌入模型约 20~40 秒），请稍候…"
 
 @legacy_router.post("/api/kb/ask")
-def api_kb_ask(question: str = Form(...)):
+def api_kb_ask(question: str = Form(..., max_length=8000)):
     """单轮问答。同步 def：FastAPI 自动在线程池执行（RAG 2.0 P1 修复：不再阻塞事件循环）。"""
     kb = get_kb_agent()
     if kb is None:
@@ -636,26 +770,24 @@ def api_kb_import(file: UploadFile = File(...)):
     if kb is None:
         state, msg = _kb_not_ready()
         return {"state": state, "result": msg}
-    # 保存上传文件到临时目录（文件名净化，防止路径穿越）
-    os.makedirs("data/uploads", exist_ok=True)
-    safe_name = os.path.basename(file.filename or "upload.bin")
-    file_path = os.path.join("data/uploads", safe_name)
-    with open(file_path, "wb") as f:
-        while True:
-            chunk = file.file.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-    # 导入知识库（互斥：导入/删除/清空串行，防止并发破坏索引）
-    try:
+    from utils.ocr import SUPPORTED_IMAGE_EXTS
+
+    safe_name = Path((file.filename or "").replace("\\", "/")).name
+    allowed = SUPPORTED_IMAGE_EXTS | {".pdf", ".pptx", ".docx", ".htm", ".html", ".txt", ".md", ".markdown"}
+    if (Path(safe_name).suffix.lower() not in allowed or ":" in safe_name or len(safe_name) > 200
+            or Path(safe_name).is_reserved() or any(ord(c) < 32 for c in safe_name)):
+        raise HTTPException(422, "不支持的文件名或格式")
+    uploads = Path(os.environ.get("OA_DATA_DIR") or "data") / "uploads"
+    uploads.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=uploads) as folder:
+        file_path = Path(folder) / safe_name
+        with file_path.open("xb") as out:
+            while chunk := file.file.read(1024 * 1024):
+                if out.tell() + len(chunk) > 20 * 1024 * 1024:
+                    raise HTTPException(413, "知识库文件不能超过 20 MiB")
+                out.write(chunk)
         with _KB_MUTATION_LOCK:
-            result = kb.import_document(file_path)
-    finally:
-        # 清理临时文件
-        try:
-            os.remove(file_path)
-        except Exception:
-            pass
+            result = kb.import_document(str(file_path))
     return {"result": result}
 
 @legacy_router.get("/api/kb/list")
@@ -686,22 +818,24 @@ def api_kb_document(doc_name: str):
     return {"result": kb.get_document_text(unquote(doc_name))}
 
 @legacy_router.post("/api/kb/delete")
-def api_kb_delete(doc_name: str = Form(...)):
+def api_kb_delete(request: Request, doc_name: str = Form(..., max_length=255)):
     """删除文档（同步 def → 线程池；变更操作互斥锁串行化）。"""
     kb = get_kb_agent()
     if kb is None:
         state, msg = _kb_not_ready()
         return {"state": state, "result": msg}
+    require_confirmation(request, doc_name)
     with _KB_MUTATION_LOCK:
         return {"result": kb.delete_document(doc_name)}
 
 @legacy_router.post("/api/kb/clear")
-def api_kb_clear():
+def api_kb_clear(request: Request):
     """清空知识库（同步 def → 线程池；变更操作互斥锁串行化）。"""
     kb = get_kb_agent()
     if kb is None:
         state, msg = _kb_not_ready()
         return {"state": state, "result": msg}
+    require_confirmation(request)
     with _KB_MUTATION_LOCK:
         return {"result": kb.clear_knowledge_base()}
 
@@ -710,7 +844,8 @@ def api_kb_clear():
 
 @legacy_router.post("/api/kb/chat")
 def api_kb_chat(
-    message: str = Form(...),
+    request: Request,
+    message: str = Form(..., min_length=1, max_length=8000),
     conversation_id: str = Form("default"),
 ):
     """
@@ -724,18 +859,22 @@ def api_kb_chat(
     if kb is None:
         state, msg = _kb_not_ready()
         return {"answer": msg, "state": state, "conversation_id": conversation_id}
-    answer = kb.chat(message, conversation_id=conversation_id)
+    key = conversation_key(request, conversation_id)
+    with _reserve_chat(key):
+        answer = kb.chat(message, conversation_id=key)
     return {"answer": answer, "conversation_id": conversation_id}
 
 @legacy_router.post("/api/kb/chat/stream")
 async def api_kb_chat_stream(
-    message: str = Form(...),
+    request: Request,
+    message: str = Form(..., min_length=1, max_length=8000),
     conversation_id: str = Form("default"),
 ):
     """SSE 流式问答：逐 token 推送最终回答。"""
     import json as _json
 
-    kb = get_kb_agent()
+    key = conversation_key(request, conversation_id)
+    kb = await run_in_threadpool(get_kb_agent)
 
     async def event_gen():
         if kb is None:
@@ -743,73 +882,88 @@ async def api_kb_chat_stream(
             yield f"data: {_json.dumps({'error': msg, 'state': state}, ensure_ascii=False)}\n\n"
             return
         try:
-            # 同步生成器在线程池中逐 token 拉取：检索/生成期间不阻塞事件循环
-            from anyio import to_thread
+            with _reserve_chat(key):
+                answer = await run_in_threadpool(kb.chat, message, conversation_id=key, stream=True)
+                gen = iter([answer] if isinstance(answer, str) else answer)
+                try:
+                    while True:
+                        chunk = await run_in_threadpool(_next_or_end, gen)
+                        if chunk is _STREAM_END:
+                            break
+                        yield f"data: {_json.dumps({'delta': chunk}, ensure_ascii=False)}\n\n"
+                    yield f"data: {_json.dumps({'done': True, 'conversation_id': conversation_id}, ensure_ascii=False)}\n\n"
+                finally:
+                    if hasattr(gen, "close"):
+                        gen.close()
+        except Exception as exc:
+            logger.warning("流式问答异常 type=%s", type(exc).__name__)
+            msg = exc.detail if isinstance(exc, HTTPException) else "流式中断"
+            yield f"data: {_json.dumps({'error': msg}, ensure_ascii=False)}\n\n"
 
-            gen = iter(kb.chat(message, conversation_id=conversation_id, stream=True))
-            while True:
-                chunk = await to_thread.run_sync(_next_or_end, gen)
-                if chunk is _STREAM_END:
-                    break
-                yield f"data: {_json.dumps({'delta': chunk}, ensure_ascii=False)}\n\n"
-            yield f"data: {_json.dumps({'done': True, 'conversation_id': conversation_id}, ensure_ascii=False)}\n\n"
-        except Exception as e:
-            logger.warning(f"流式问答异常: {e}")
-            yield f"data: {_json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    return StreamingResponse(event_gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @legacy_router.post("/api/kb/chat/clear")
-async def api_kb_chat_clear(conversation_id: str = Form("default")):
+def api_kb_chat_clear(request: Request, conversation_id: str = Form("default")):
     """清除指定对话的历史记录。"""
     kb = get_kb_agent()
     if kb is None:
         return {"ok": False}
-    kb.clear_conversation(conversation_id)
+    key = conversation_key(request, conversation_id)
+    with _reserve_chat(key):
+        kb.clear_conversation(key)
     return {"ok": True, "conversation_id": conversation_id}
 
 
 @legacy_router.get("/api/kb/chat/history")
-async def api_kb_chat_history(conversation_id: str = "default"):
+def api_kb_chat_history(request: Request, conversation_id: str = "default"):
     """获取对话历史。"""
-    rows = db.get_conversation_messages(conversation_id)
+    rows = db.get_conversation_messages(conversation_key(request, conversation_id))
     return {"messages": [{"role": r["role"], "content": r["content"]} for r in rows]}
 
 @legacy_router.get("/api/kb/conversations")
-async def api_kb_conversations(limit: int = 50):
-    """对话列表（按最近更新倒序）。"""
-    return {"conversations": db.list_conversations(limit)}
+def api_kb_conversations(request: Request, limit: int = 50):
+    scope = owner(request)
+    rows = db.list_conversations(max(1, min(100, limit)), owner=scope)
+    for row in rows:
+        if scope:
+            row["id"] = row["id"].removeprefix(f"@{scope}:")
+    return {"conversations": rows}
 
 
 @legacy_router.post("/api/kb/conversation")
-async def api_kb_conversation_create():
+def api_kb_conversation_create(request: Request):
     """新建对话，返回新对话 ID。"""
-    conv_id = db.create_conversation("新对话")
+    conv_id = uuid.uuid4().hex
+    db.create_conversation("新对话", conversation_key(request, conv_id))
     return {"ok": True, "conversation_id": conv_id, "title": "新对话"}
 
 
 @legacy_router.post("/api/kb/conversation/delete")
-async def api_kb_conversation_delete(conversation_id: str = Form(...)):
+def api_kb_conversation_delete(request: Request, conversation_id: str = Form(...)):
     """删除对话及其全部消息。"""
-    ok = db.delete_conversation(conversation_id)
+    key = conversation_key(request, conversation_id)
+    with _reserve_chat(key):
+        ok = db.delete_conversation(key)
     return {"ok": ok, "conversation_id": conversation_id}
 
 
 @legacy_router.post("/api/kb/conversation/rename")
-async def api_kb_conversation_rename(
+def api_kb_conversation_rename(
+    request: Request,
     conversation_id: str = Form(...),
     title: str = Form(...),
 ):
     """重命名对话标题。"""
-    ok = db.rename_conversation(conversation_id, title.strip() or "新对话")
+    ok = db.rename_conversation(conversation_key(request, conversation_id), title.strip() or "新对话")
     return {"ok": ok, "conversation_id": conversation_id, "title": title}
 
 
 # ============ 批量问答 API (v2.4) ============
 
 @legacy_router.post("/api/kb/batch-ask")
-def api_kb_batch_ask(questions: str = Form("")):
+def api_kb_batch_ask(questions: str = Form("", max_length=80000)):
     """
     批量处理多个问题（最多 20 题并行，内部线程池）。同步 def → 外层线程池。
 
@@ -825,34 +979,32 @@ def api_kb_batch_ask(questions: str = Form("")):
     if not question_list:
         return {"results": [], "error": "未提供有效问题"}
 
-    max_batch = app_config.get("knowledge_base.agentic_rag.batch_max_questions", 20)
+    max_batch = min(20, max(1, int(app_config.get("knowledge_base.agentic_rag.batch_max_questions", 20))))
     if len(question_list) > max_batch:
         question_list = question_list[:max_batch]
 
     import concurrent.futures
+    import contextvars
 
-    provider = app_config.get("llm.provider", "ollama")
-    max_workers = min(len(question_list), app_config.get("knowledge_base.agentic_rag.parallel_workers", 5))
-
-    logger.info(f"批量问答: {len(question_list)} 题, workers={max_workers}")
-
-    results = [None] * len(question_list)
-
-    def process(idx, q):
-        try:
-            return idx, kb.query(q)
-        except Exception as e:
-            return idx, f"[错误] {str(e)}"
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process, i, q): i for i, q in enumerate(question_list)}
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                idx, answer = future.result()
-                results[idx] = {"question": question_list[idx], "answer": answer}
-            except Exception as e:
-                idx = futures[future]
-                results[idx] = {"question": question_list[idx], "answer": f"[错误] {e}"}
+    if any(len(q) > 8000 for q in question_list):
+        raise HTTPException(422, "单个问题过长")
+    max_workers = max(1, min(5, len(question_list), int(app_config.get("knowledge_base.agentic_rag.parallel_workers", 5))))
+    if not _batch_slots.acquire(blocking=False):
+        raise HTTPException(429, "批量任务繁忙，请稍后重试")
+    results = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {q: executor.submit(contextvars.copy_context().run, kb.query, q)
+                       for q in dict.fromkeys(question_list)}
+            for q in question_list:
+                try:
+                    answer = futures[q].result()
+                except Exception as exc:
+                    logger.warning("批量问答异常 type=%s", type(exc).__name__)
+                    answer = "[错误] 暂时无法生成回答"
+                results.append({"question": q, "answer": answer})
+    finally:
+        _batch_slots.release()
 
     return {"results": results, "total": len(results)}
 
@@ -872,7 +1024,7 @@ def _get_kg_store():
 
 
 @legacy_router.post("/api/kg/search")
-async def api_kg_search(query: str = Form(...), entity_type: str = Form(None)):
+def api_kg_search(query: str = Form(...), entity_type: str = Form(None)):
     """搜索知识图谱中的实体（按名称/描述）。"""
     store = _get_kg_store()
     if store is None:
@@ -890,7 +1042,7 @@ async def api_kg_search(query: str = Form(...), entity_type: str = Form(None)):
 
 
 @legacy_router.post("/api/kg/explore")
-async def api_kg_explore(node_id: str = Form(...), depth: int = Form(2)):
+def api_kg_explore(node_id: str = Form(...), depth: int = Form(2)):
     """提取以指定节点为中心的子图（供可视化）。"""
     store = _get_kg_store()
     if store is None:
@@ -903,7 +1055,7 @@ async def api_kg_explore(node_id: str = Form(...), depth: int = Form(2)):
 
 
 @legacy_router.post("/api/kg/path")
-async def api_kg_path(source: str = Form(...), target: str = Form(...)):
+def api_kg_path(source: str = Form(...), target: str = Form(...)):
     """查找两个实体之间的最短路径。"""
     store = _get_kg_store()
     if store is None:
@@ -918,7 +1070,7 @@ async def api_kg_path(source: str = Form(...), target: str = Form(...)):
 
 
 @legacy_router.get("/api/kg/stats")
-async def api_kg_stats():
+def api_kg_stats():
     """获取知识图谱统计信息。"""
     store = _get_kg_store()
     if store is None:
@@ -934,7 +1086,7 @@ async def api_kg_stats():
 # ============ 运维命令大全 API ============
 
 @legacy_router.get("/api/commands")
-async def api_commands():
+def api_commands():
     """
     返回运维常用命令大全数据。
     前端优先使用静态 commands.js 加载，此端点作为备用/扩展接口。
@@ -974,7 +1126,7 @@ async def api_commands():
         return data
     except Exception as e:
         logger.error(f"加载命令数据失败: {e}")
-        return {"categories": [], "commands": [], "error": str(e)}
+        return {"categories": [], "commands": [], "error": "命令参考资源不可用"}
 
 
 # ============ 启动入口 ============
@@ -988,7 +1140,7 @@ def run_server(host: str = "127.0.0.1", port: int = 7860, enable_background_serv
         print(f"[安全门禁] 拒绝启动：{exc}")
         print("修复方式：在 .env 设置 OA_AUTH_PASSWORD（非默认强密码），或改绑 127.0.0.1（仅本机访问）。")
         raise SystemExit(1) from None
-    uvicorn.run(create_app(enable_background_services), host=host, port=port, log_level="info")
+    uvicorn.run(create_app(enable_background_services), host=host, port=port, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":

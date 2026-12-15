@@ -471,6 +471,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         reason = _forbidden_target_reason(host)
         if reason:
             raise _RedirectBlockedError(newurl, reason)
+        if host != _url_host(req.full_url):
+            raise _RedirectBlockedError(newurl, "跨主机重定向需单独发起诊断")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

@@ -16,6 +16,8 @@
 """
 
 import os
+import json
+import re
 import sys
 from datetime import datetime
 from typing import Optional  # noqa: F401 保留供类型标注使用
@@ -31,6 +33,16 @@ logger = get_logger(__name__)
 IS_WINDOWS = sys.platform == "win32"
 
 
+def _parameters(config_text: str) -> dict:
+    if config_text.lstrip().startswith("{"):
+        return json.loads(config_text)
+    return dict(part.split("=", 1) for part in config_text.split() if "=" in part)
+
+
+def _tool_env(**overrides):
+    return {**{k: v for k, v in os.environ.items() if not k.upper().startswith("OA_")}, **overrides}
+
+
 def _exec_sql(host: str, port: int, user: str, password: str, sql: str, database: str = "") -> str:
     """
     执行 MySQL 查询（通过 mysql 命令行客户端）。
@@ -44,7 +56,6 @@ def _exec_sql(host: str, port: int, user: str, password: str, sql: str, database
         f"-h{host}",
         f"-P{port}",
         f"-u{user}",
-        f"-p{password}",
         "-N",       # 跳过列名
         "-B",       # 批量模式（Tab 分隔）
     ]
@@ -56,6 +67,7 @@ def _exec_sql(host: str, port: int, user: str, password: str, sql: str, database
     try:
         result = subprocess.run(
             args,
+            env=_tool_env(MYSQL_PWD=password),
             shell=False,
             capture_output=True,
             text=True,
@@ -83,14 +95,13 @@ def _exec_redis(host: str, port: int, password: str, command: str) -> str:
     redis_cmd = "redis-cli" if not IS_WINDOWS else "redis-cli.exe"
 
     args = [redis_cmd, "-h", host, "-p", str(port)]
-    if password:
-        args.extend(["-a", password])
     args.extend(command.split())
 
     import subprocess
     try:
         result = subprocess.run(
             args,
+            env=_tool_env(REDISCLI_AUTH=password),
             shell=False,
             capture_output=True,
             text=True,
@@ -125,19 +136,14 @@ def check_mysql_status(config_text: str) -> str:
         MySQL 健康报告：连接状态、慢查询数、连接使用率、InnoDB 缓冲池命中率
     """
     # 解析参数
-    params = {}
-    for part in config_text.replace("\n", " ").split():
-        if "=" in part:
-            k, v = part.split("=", 1)
-            params[k.strip()] = v.strip()
+    params = _parameters(config_text)
 
     host = params.get("host", "127.0.0.1")
     port = int(params.get("port", 3306))
     user = params.get("user", "root")
     password = params.get("password", "")
 
-    if not password:
-        # 尝试从环境变量读取
+    if not password and not params.get("explicit"):
         password = os.environ.get("OA_MYSQL_PASSWORD", "")
 
     if not password:
@@ -287,11 +293,7 @@ def show_mysql_slow_queries(config_text: str) -> str:
     Returns:
         慢查询列表
     """
-    params = {}
-    for part in config_text.replace("\n", " ").split():
-        if "=" in part:
-            k, v = part.split("=", 1)
-            params[k.strip()] = v.strip()
+    params = _parameters(config_text)
 
     host = params.get("host", "127.0.0.1")
     port = int(params.get("port", 3306))
@@ -299,7 +301,7 @@ def show_mysql_slow_queries(config_text: str) -> str:
     password = params.get("password", "")
     limit = int(params.get("limit", 10))
 
-    if not password:
+    if not password and not params.get("explicit"):
         password = os.environ.get("OA_MYSQL_PASSWORD", "")
 
     if not password:
@@ -343,11 +345,7 @@ def check_redis_status(config_text: str) -> str:
     Returns:
         Redis 健康报告：内存使用、命中率、连接数、键数量、持久化状态
     """
-    params = {}
-    for part in config_text.replace("\n", " ").split():
-        if "=" in part:
-            k, v = part.split("=", 1)
-            params[k.strip()] = v.strip()
+    params = _parameters(config_text)
 
     host = params.get("host", "127.0.0.1")
     port = int(params.get("port", 6379))
@@ -482,7 +480,6 @@ def _exec_sqlcmd(host: str, port: int, user: str, password: str, sql: str, datab
         sqlcmd_cmd,
         "-S", f"{host},{port}",
         "-U", user,
-        "-P", password,
         "-d", database,
         "-h", "-1",
         "-W",
@@ -494,6 +491,7 @@ def _exec_sqlcmd(host: str, port: int, user: str, password: str, sql: str, datab
     try:
         result = subprocess.run(
             args,
+            env=_tool_env(SQLCMDPASSWORD=password),
             shell=False,
             capture_output=True,
             text=True,
@@ -522,49 +520,39 @@ def _exec_sqlplus(host: str, port: int, user: str, password: str, sql: str, serv
     """通过 sqlplus 执行 Oracle 查询"""
     sqlplus_cmd = "sqlplus" if not IS_WINDOWS else "sqlplus.exe"
 
-    if service_name:
-        connect_str = f"{user}/{password}@{host}:{port}/{service_name}"
-    else:
-        connect_str = f"{user}/{password}@{host}:{port}/orcl"
-
-    # 将 SQL 写入临时文件，避免 shell 转义问题
-    import tempfile
-    sql_file = os.path.join(tempfile.gettempdir(), "oa_ops_oracle.sql")
+    import subprocess
+    service_name = service_name or "orcl"
+    if (not all(re.fullmatch(r"[\w.$#-]+", part) for part in (host, user, service_name))
+            or any(c in password for c in '"\n\r\0') or not 1 <= int(port) <= 65535):
+        return "__ERROR__: Oracle 连接参数无效"
+    script = (
+        "SET DEFINE OFF\nWHENEVER SQLERROR EXIT FAILURE\n"
+        f'CONNECT {user}/"{password}"@{host}:{port}/{service_name}\n'
+        "SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 500\n"
+        f"{sql.rstrip().rstrip(';')};\nEXIT;\n"
+    )
     try:
-        with open(sql_file, "w", encoding="utf-8") as f:
-            f.write(f"SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 500;\n{sql}\nEXIT;\n")
-
-        args = [sqlplus_cmd, "-S", connect_str, f"@{sql_file}"]
-        import subprocess
-        try:
-            result = subprocess.run(
-                args,
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                encoding="gbk" if IS_WINDOWS else "utf-8",
-                errors="ignore",
-            )
-            output = (result.stdout or result.stderr or "").strip()
-            if "ORA-" in output:
-                if "invalid username/password" in output.lower() or "logon denied" in output.lower():
-                    return "__ERROR__: Oracle 登录失败，请检查用户名和密码"
-                if "TNS:" in output or "no listener" in output.lower():
-                    return f"__ERROR__: 无法连接到 {host}:{port}，请检查监听器状态"
-                return f"__ERROR__: {output[:200]}"
-            if "SP2-" in output or "Unable to resolve" in output:
-                return "__ERROR__: sqlplus 无法解析连接字符串"
-            return output
-        except subprocess.TimeoutExpired:
-            return "__ERROR__: 查询超时"
-        except FileNotFoundError:
-            return "__ERROR__: sqlplus 未安装，请安装 Oracle Instant Client"
-    finally:
-        try:
-            os.remove(sql_file)
-        except Exception:
-            pass
+        result = subprocess.run(
+            [sqlplus_cmd, "-S", "-L", "/nolog"], input=script, env=_tool_env(),
+            shell=False, capture_output=True, text=True, timeout=15,
+            encoding="gbk" if IS_WINDOWS else "utf-8", errors="ignore",
+        )
+        output = (result.stdout or result.stderr or "").strip()
+        if password and len(password) >= 4:
+            output = output.replace(password, "***")
+        if "ORA-" in output:
+            if "invalid username/password" in output.lower() or "logon denied" in output.lower():
+                return "__ERROR__: Oracle 登录失败，请检查用户名和密码"
+            if "TNS:" in output or "no listener" in output.lower():
+                return f"__ERROR__: 无法连接到 {host}:{port}，请检查监听器状态"
+            return f"__ERROR__: {output[:200]}"
+        if "SP2-" in output or "Unable to resolve" in output:
+            return "__ERROR__: sqlplus 无法解析连接字符串"
+        return output if result.returncode == 0 else "__ERROR__: Oracle 查询失败"
+    except subprocess.TimeoutExpired:
+        return "__ERROR__: 查询超时"
+    except FileNotFoundError:
+        return "__ERROR__: sqlplus 未安装，请安装 Oracle Instant Client"
 
 
 # ========== SQL Server 检测工具 ==========
@@ -581,18 +569,14 @@ def check_mssql_status(config_text: str) -> str:
     Returns:
         SQL Server 健康报告：版本号、活跃连接数、数据库大小、阻塞会话数、最近备份时间
     """
-    params = {}
-    for part in config_text.replace("\n", " ").split():
-        if "=" in part:
-            k, v = part.split("=", 1)
-            params[k.strip()] = v.strip()
+    params = _parameters(config_text)
 
     host = params.get("host", "127.0.0.1")
     port = int(params.get("port", 1433))
     user = params.get("user", "sa")
     password = params.get("password", "")
 
-    if not password:
+    if not password and not params.get("explicit"):
         password = os.environ.get("OA_MSSQL_PASSWORD", "")
 
     if not password:
@@ -721,11 +705,7 @@ def check_oracle_status(config_text: str) -> str:
     Returns:
         Oracle 健康报告：版本号、实例状态、表空间使用率、活跃会话数、归档日志状态
     """
-    params = {}
-    for part in config_text.replace("\n", " ").split():
-        if "=" in part:
-            k, v = part.split("=", 1)
-            params[k.strip()] = v.strip()
+    params = _parameters(config_text)
 
     host = params.get("host", "127.0.0.1")
     port = int(params.get("port", 1521))
@@ -733,7 +713,7 @@ def check_oracle_status(config_text: str) -> str:
     password = params.get("password", "")
     service_name = params.get("service", "orcl")
 
-    if not password:
+    if not password and not params.get("explicit"):
         password = os.environ.get("OA_ORACLE_PASSWORD", "")
 
     if not password:
@@ -939,52 +919,44 @@ class DBCheckAgent:
         try:
             from langchain_openai import ChatOpenAI
             from langchain.agents import create_agent
+            from utils.prompt_safety import UNTRUSTED_DATA_GUARD
 
             llm = ChatOpenAI(
                 api_key=self.llm_api_key,
                 base_url=self.llm_base_url,
                 model=self.llm_model,
                 temperature=0.2,
-                max_tokens=2048,
+                max_tokens=2048, timeout=45, max_retries=0,
             )
             self._agent = create_agent(
                 model=llm,
-                tools=DB_INSPECTION_TOOLS,
-                system_prompt=DB_SYSTEM_PROMPT,
+                tools=[],  # A narrator may not choose new database targets.
+                system_prompt="只解释给定只读检查结果，不执行操作，不编造缺失的指标。" + UNTRUSTED_DATA_GUARD,
             )
             logger.info("数据库巡检Agent初始化完成")
         except Exception as e:
             logger.warning(f"数据库巡检Agent初始化失败: {e}")
 
-    def check_mysql(self, host: str, port: int, user: str, password: str) -> str:
-        """检测 MySQL 健康状态"""
-        config_text = f"host={host} port={port} user={user} password={password}"
-        if self._agent:
+    def _summarize(self, evidence: str) -> str:
+        from utils.prompt_safety import wrap_untrusted
+        if self._agent and evidence and "连接失败" not in evidence:
             try:
-                result = self._agent.invoke({
-                    "messages": [{"role": "user", "content": f"请检测 MySQL 数据库 {host}:{port} 的健康状态"}]
-                })
-                msgs = result.get("messages", [])
-                if msgs:
-                    return msgs[-1].content
-            except Exception as e:
-                logger.warning(f"Agent MySQL 检测降级: {e}")
-        return check_mysql_status.invoke({"config_text": config_text})
+                result = self._agent.invoke({"messages": [
+                    {"role": "user", "content": wrap_untrusted(evidence[:6000], "数据库巡检")}
+                ]})
+                if result.get("messages"):
+                    return evidence + "\n\nAI 摘要（仅供参考）\n" + result["messages"][-1].content
+            except Exception as exc:
+                logger.warning("数据库摘要不可用 type=%s", type(exc).__name__)
+        return evidence
+
+    def check_mysql(self, host: str, port: int, user: str, password: str) -> str:
+        text = json.dumps(dict(host=host, port=port, user=user, password=password, explicit=True))
+        return self._summarize(check_mysql_status.invoke({"config_text": text}))
 
     def check_mssql(self, host: str, port: int, user: str, password: str) -> str:
-        """检测 SQL Server 健康状态"""
-        config_text = f"host={host} port={port} user={user} password={password}"
-        if self._agent:
-            try:
-                result = self._agent.invoke({
-                    "messages": [{"role": "user", "content": f"请检测 SQL Server {host}:{port} 的健康状态"}]
-                })
-                msgs = result.get("messages", [])
-                if msgs:
-                    return msgs[-1].content
-            except Exception as e:
-                logger.warning(f"Agent MSSQL 检测降级: {e}")
-        return check_mssql_status.invoke({"config_text": config_text})
+        text = json.dumps(dict(host=host, port=port, user=user, password=password, explicit=True))
+        return self._summarize(check_mssql_status.invoke({"config_text": text}))
 
     def check_oracle(self, host: str, port: int, user: str, password: str, service: str = "orcl") -> str:
         """检测 Oracle 健康状态"""

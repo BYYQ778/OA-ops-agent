@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 import platform
-import shutil
 import sys
 import time
 from dataclasses import asdict
@@ -139,8 +138,7 @@ def run_evaluation(
     if not items:
         raise ValueError(f"split={split} 没有可用条目")
 
-    if rebuild and Path(index_dir).exists():
-        shutil.rmtree(index_dir, ignore_errors=True)
+    # Retain rebuild for API compatibility. Each pipeline always builds a fresh, isolated index.
 
     legacy_pipeline = LegacyPipeline(Path(index_dir) / "legacy")
     hybrid_pipeline = HybridPipeline(

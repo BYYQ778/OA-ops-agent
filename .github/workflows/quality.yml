@@ -38,8 +38,12 @@ jobs:
           name: coverage-${{ github.sha }}
           path: coverage.xml
           if-no-files-found: warn
+      - name: Check workspace JavaScript
+        run: |
+          node --check ui/static/dashboard.js
+          node --check ui/static/workspace.js
       - name: Compile Python sources
-        run: uv run python -m compileall -q agents ui utils main.py desktop_app.py
+        run: uv run python -m compileall -q agents ui utils scripts main.py desktop_app.py
 
   docker-core:
     runs-on: ubuntu-latest

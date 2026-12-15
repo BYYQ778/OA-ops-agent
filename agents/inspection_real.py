@@ -27,6 +27,7 @@ from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 
 from utils.config import config
+from utils import host_metrics
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -475,10 +476,10 @@ def run_ssh_inspection() -> Dict:
     支持的模式: simulated | ssh | local | auto
     - simulated: 随机模拟数据
     - ssh: 远程SSH真实检测
-    - local: 本机Windows命令真实检测
+    - local: 本机 Windows / Linux 真实检测
     - auto: 优先 SSH → local（逐级降级）；全部失败时返回错误信息（由上层展示，不伪造模拟数据）
     """
-    mode = config.get("inspection.mode", "simulated")
+    mode = config.get("inspection.mode", "local")
 
     # ---- 纯模拟模式 ----
     if mode == "simulated":
@@ -506,6 +507,9 @@ def run_ssh_inspection() -> Dict:
             try:
                 inspector = RealInspector(host_cfg)
                 host_results = inspector.run_full_inspection()
+                if not host_results or all("SSH 未连接" in r.get("result", "") for r in host_results):
+                    errors.append("SSH 未连接")
+                    continue
                 all_results.extend(host_results)
                 hosts_success += 1
             except Exception as e:
@@ -550,20 +554,28 @@ def run_ssh_inspection() -> Dict:
                 "error": f"SSH 与本地检测均失败 — SSH: {error_msg}；本地: {local_error}",
             }
 
-    # ---- 未识别的模式 ----
-    return {"success": True, "mode": "simulated", "results": [], "report": ""}
+    return {"success": False, "mode": mode, "results": [], "error": "未知巡检模式"}
+
+
+def _local_inspector():
+    if os.name == "nt":
+        return LocalInspector()
+    if os.path.exists("/proc/stat"):
+        return LinuxInspector()
+    raise OSError("此平台暂不支持本机巡检")
 
 
 def _try_local_inspection() -> Dict:
-    """尝试本机 Windows 检测，失败则返回降级标记"""
+    """尝试本机检测，失败返回错误标记"""
     try:
-        inspector = LocalInspector()
+        inspector = _local_inspector()
+        platform = "Windows" if os.name == "nt" else "Linux"
         results = inspector.run_full_inspection()
         report_lines = [
             "=" * 55,
             f"  OA系统巡检报告（本机真实检测）",
             f"  巡检时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"  巡检模式:  本机 Windows 命令检测",
+            f"  巡检模式:  本机 {platform} 检测",
             f"  主机名: {inspector.hostname}",
             "=" * 55,
             "",
@@ -577,7 +589,7 @@ def _try_local_inspection() -> Dict:
 
         return {
             "success": True,
-            "mode": "local",
+            "mode": "local", "platform": platform,
             "results": results,
             "report": "\n".join(report_lines),
         }
@@ -650,7 +662,7 @@ class LocalInspector:
         lines = [f"[{self.hostname}] OA应用服务检测:"]
 
         if "java.exe" in out:
-            lines.append("  [正常] Java 进程运行中")
+            lines.append("  [信息] Java 进程运行中，OA 可用性需独立验证")
             java_count = out.count("java.exe")
             lines.append(f"  Java 进程数: {java_count}")
             # 内存使用
@@ -668,11 +680,13 @@ class LocalInspector:
         return "\n".join(lines)
 
     def check_disk(self) -> str:
-        """本机磁盘检测 (wmic)"""
+        """兼容已有的 Windows CSV 解析。WMIC 不存在时使用系统 API。"""
         threshold = config.get("inspection.disk_threshold", 85)
         out = self._run_cmd(
             ["wmic", "logicaldisk", "where", "DriveType=3", "get", "Caption,Size,FreeSpace", "/format:csv"]
         )
+        if out.startswith("命令执行失败"):
+            return self.native_disk()
         lines = [f"[{self.hostname}] 磁盘使用检测:"]
 
         for line in out.split("\n"):
@@ -704,6 +718,8 @@ class LocalInspector:
         out = self._run_cmd(
             ["wmic", "OS", "get", "TotalVisibleMemorySize,FreePhysicalMemory", "/format:csv"]
         )
+        if out.startswith("命令执行失败"):
+            return self.native_memory()
         lines = [f"[{self.hostname}] 内存使用检测:"]
 
         for line in out.split("\n"):
@@ -731,6 +747,27 @@ class LocalInspector:
 
         return "\n".join(lines) if len(lines) > 1 else f"[{self.hostname}] 内存检测: 无数据"
 
+    def native_disk(self):
+        lines = [f"[{self.hostname}] 磁盘使用检测:"]
+        for label, used in host_metrics.disk_percentages():
+            status = "告警" if used >= config.get("inspection.disk_threshold", 85) else "正常"
+            lines.append(f"  [{status}] {label}: 使用率 {used}%")
+        if len(lines) == 1:
+            lines.append("  [未知] 未读取到可用文件系统")
+        return "\n".join(lines)
+
+    def native_memory(self):
+        total, free = host_metrics.memory_bytes()
+        pct = round(100 * (1 - free / total), 1)
+        status = "告警" if pct >= config.get("inspection.memory_threshold", 90) else "正常"
+        return (f"[{self.hostname}] 内存使用检测:\n  [{status}] 内存使用率: {pct}%"
+                f"\n  总内存: {total / 2**30:.1f}GB | 已用: {(total - free) / 2**30:.1f}GB")
+
+    def check_cpu(self):
+        pct = host_metrics.cpu_percent()
+        status = "告警" if pct >= config.get("inspection.cpu_threshold", 90) else "正常"
+        return f"[{self.hostname}] CPU检测:\n  [{status}] CPU 使用率: {pct}%（采样 250 毫秒）"
+
     def run_full_inspection(self) -> List[Dict]:
         """执行完整本机巡检"""
         results = []
@@ -740,6 +777,7 @@ class LocalInspector:
             ("oa", "OA应用服务", self.check_oa_service),
             ("disk", "磁盘使用", self.check_disk),
             ("memory", "内存使用", self.check_memory),
+            ("cpu", "CPU 使用", self.check_cpu),
         ]
 
         for check_type, name_cn, method in check_methods:
@@ -757,3 +795,27 @@ class LocalInspector:
             })
 
         return results
+
+
+class LinuxInspector(LocalInspector):
+    """Check the process namespace visible to this app, including in containers."""
+
+    check_memory = LocalInspector.native_memory
+    check_disk = LocalInspector.native_disk
+
+    def check_ports(self):
+        ports = host_metrics.linux_listeners()
+        lines = [f"[{self.hostname}] 端口检测:"]
+        for port, name in config.get("inspection.monitored_ports", {}).items():
+            active = int(port) in ports
+            lines.append(f"  [{'正常' if active else '异常'}] 端口 {port} ({name}): {'监听中' if active else '未监听'}")
+        return "\n".join(lines)
+
+    def check_nginx(self):
+        count = host_metrics.linux_process_count("nginx")
+        state = f"[正常] Nginx 进程运行中，数量 {count}" if count else "[信息] Nginx 未安装或未运行"
+        return f"[{self.hostname}] Nginx服务检测:\n  {state}"
+
+    def check_oa_service(self):
+        count = host_metrics.linux_process_count("java")
+        return f"[{self.hostname}] OA应用服务检测:\n  [信息] Java 进程数: {count}，OA 可用性需独立验证"

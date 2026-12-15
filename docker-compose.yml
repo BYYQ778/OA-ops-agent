@@ -24,6 +24,9 @@ services:
         required: false
     environment:
       - PYTHONUNBUFFERED=1
+      - OA_AUTH_ENABLED=1
+      - OA_AUTH_BYPASS_LOOPBACK=0
+      - OA_CONFIG_READONLY=1
     restart: unless-stopped
     # 资源限制
     deploy:

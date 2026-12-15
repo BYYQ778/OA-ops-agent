@@ -398,7 +398,7 @@ def test_unified_simulated_mode_survives_db_failure(monkeypatch) -> None:
     assert report.rstrip().endswith("提示: 模拟模式使用随机数据。配置 SSH 或切换 local 模式启用真实检测。")
 
 
-def test_unified_auto_mode_degrades_to_simulated(monkeypatch) -> None:
+def test_unified_auto_refuses_simulated_fallback(monkeypatch) -> None:
     _patch_config_get(monkeypatch, {"inspection.mode": "auto"})
     monkeypatch.setattr(inspection_real, "run_ssh_inspection",
                         lambda: {"success": True, "mode": "simulated", "results": [], "report": ""})
@@ -406,19 +406,18 @@ def test_unified_auto_mode_degrades_to_simulated(monkeypatch) -> None:
     monkeypatch.setattr(inspection_agent, "save_inspection_to_db", Mock())
     monkeypatch.setattr(inspection_agent, "_try_ai_report", lambda records: "")
     report = run_unified_inspection()
-    assert "OA系统巡检报告（自动降级 - 模拟数据）" in report
-    assert "巡检模式: SSH 不可用，已自动降级为模拟" in report
-    assert "提示: SSH 不可用，已自动使用模拟数据。可改为 local 使用本机检测。" in report
+    assert "[错误]" in report and "模拟数据" not in report
+    inspection_agent.save_inspection_to_db.assert_not_called()
 
 
-def test_unified_unknown_mode_falls_back_to_degraded_report(monkeypatch) -> None:
+def test_unified_unknown_mode_is_rejected(monkeypatch) -> None:
     _patch_config_get(monkeypatch, {"inspection.mode": "bogus"})
     _stub_simulated_tools(monkeypatch)
     monkeypatch.setattr(inspection_agent, "save_inspection_to_db", Mock())
     monkeypatch.setattr(inspection_agent, "_try_ai_report", lambda records: "")
     report = run_unified_inspection()
-    assert "OA系统巡检报告（降级模式）" in report
-    assert "提示: 模拟模式使用随机数据。" in report
+    assert "未识别" in report
+    inspection_agent.save_inspection_to_db.assert_not_called()
 
 
 def test_unified_ssh_mode_builds_real_report_and_persists(monkeypatch) -> None:
@@ -480,19 +479,22 @@ def test_unified_local_mode_keeps_report_when_persist_fails(monkeypatch) -> None
     monkeypatch.setattr(inspection_agent, "_try_ai_report", lambda records: "")
     report = run_unified_inspection()
     assert "共 2 项检测完成" in report
+    assert report.startswith(inspection_agent.UNSAVED_REPORT)
+    assert "db down" not in report
 
 
-def test_unified_non_ssh_mode_ignores_missing_paramiko(monkeypatch) -> None:
+def test_unified_auto_module_failure_is_explicit(monkeypatch) -> None:
     _patch_config_get(monkeypatch, {"inspection.mode": "auto"})
     monkeypatch.setitem(sys.modules, "agents.inspection_real", None)
     _stub_simulated_tools(monkeypatch)
     monkeypatch.setattr(inspection_agent, "save_inspection_to_db", Mock())
     monkeypatch.setattr(inspection_agent, "_try_ai_report", lambda records: "")
     report = run_unified_inspection()
-    assert "OA系统巡检报告（自动降级 - 模拟数据）" in report
+    assert "[错误]" in report
+    inspection_agent.save_inspection_to_db.assert_not_called()
 
 
-def test_unified_local_mode_falls_back_when_inspector_crashes(monkeypatch) -> None:
+def test_unified_local_mode_reports_inspector_crash(monkeypatch) -> None:
     _patch_config_get(monkeypatch, {"inspection.mode": "local"})
 
     def _boom():
@@ -503,7 +505,8 @@ def test_unified_local_mode_falls_back_when_inspector_crashes(monkeypatch) -> No
     monkeypatch.setattr(inspection_agent, "save_inspection_to_db", Mock())
     monkeypatch.setattr(inspection_agent, "_try_ai_report", lambda records: "")
     report = run_unified_inspection()
-    assert "OA系统巡检报告（降级模式）" in report
+    assert "[错误]" in report
+    inspection_agent.save_inspection_to_db.assert_not_called()
 
 
 def test_unified_ssh_mode_surfaces_unexpected_error(monkeypatch) -> None:
@@ -513,7 +516,8 @@ def test_unified_ssh_mode_surfaces_unexpected_error(monkeypatch) -> None:
         raise RuntimeError("巡检器内部崩溃")
 
     monkeypatch.setattr(inspection_real, "run_ssh_inspection", _boom)
-    assert run_unified_inspection() == "SSH 巡检失败: 巡检器内部崩溃"
+    report = run_unified_inspection()
+    assert report.startswith("SSH 巡检失败") and "巡检器内部崩溃" not in report
 
 
 def test_unified_ssh_mode_hints_when_paramiko_missing(monkeypatch) -> None:
@@ -524,7 +528,7 @@ def test_unified_ssh_mode_hints_when_paramiko_missing(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("ssh_result,expected", [
-    ({"success": False, "mode": "ssh", "results": [], "error": "认证失败: 密码错误"}, "认证失败: 密码错误"),
+    ({"success": False, "mode": "ssh", "results": [], "error": "认证失败: 密码错误"}, "SSH 连接失败"),
     ({"success": False, "mode": "ssh", "results": []}, "SSH 连接失败"),
 ])
 def test_unified_ssh_connection_failure_returns_troubleshooting(monkeypatch, ssh_result, expected) -> None:
@@ -532,7 +536,7 @@ def test_unified_ssh_connection_failure_returns_troubleshooting(monkeypatch, ssh
     monkeypatch.setattr(inspection_real, "run_ssh_inspection", lambda: dict(ssh_result))
     report = run_unified_inspection()
     assert "OA系统巡检报告（SSH 连接失败）" in report
-    assert expected in report
+    assert expected in report and "认证失败: 密码错误" not in report
     assert "1. 检查 config.yaml → inspection.ssh_hosts 配置" in report
     assert "4. 如需使用模拟模式: 修改 inspection.mode 为 simulated" in report
     assert "SSH 真实服务器" not in report

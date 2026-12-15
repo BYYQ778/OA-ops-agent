@@ -10,6 +10,9 @@
 
 import os
 import re
+import json
+import tempfile
+from pathlib import Path
 import sys
 import yaml
 from typing import Any, Optional
@@ -48,6 +51,22 @@ def _load_dotenv():
                     os.environ[key] = value
 
 
+def atomic_text(path, content):
+    """Validate before calling. Replace only after flushing a sibling file."""
+    dest = Path(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temp, dest)
+        finally:
+            stream.close()
+            temp.unlink(missing_ok=True)
+
+
 class Config:
     """
     配置管理器（单例模式）。
@@ -83,13 +102,31 @@ class Config:
             with open(config_path, "r", encoding="utf-8") as f:
                 raw = f.read()
 
-            # 替换环境变量占位符 ${VAR_NAME} 或 ${VAR_NAME:默认值}
-            raw = self._resolve_env_vars(raw)
-
-            import yaml
-            self._data = yaml.safe_load(raw) or {}
+            self._data = self._parse(raw)
         else:
             self._data = {}
+
+    def _parse(self, raw):
+        # Parse structure before substitution. Secrets containing YAML punctuation stay scalar.
+        refs = {}
+
+        def placeholder(match):
+            key = f"__OA_ENV_{len(refs)}__"
+            refs[key] = match.group()
+            return key
+
+        data = yaml.safe_load(re.sub(r"\$\{[^}]+\}", placeholder, raw)) or {}
+
+        def expand(value):
+            if isinstance(value, dict):
+                return {k: expand(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [expand(v) for v in value]
+            if isinstance(value, str):
+                return re.sub(r"__OA_ENV_\d+__", lambda m: self._resolve_env_vars(refs.get(m[0], m[0])), value)
+            return value
+
+        return expand(data)
 
     def _resolve_env_vars(self, text: str) -> str:
         """
@@ -157,13 +194,24 @@ class Config:
             lines = f.readlines()
 
         for path, value in updates.items():
-            if not self._replace_in_lines(lines, path.split("."), str(value)):
+            scalar = str(value)
+            if isinstance(value, str) and (
+                not re.fullmatch(r"[a-zA-Z0-9_./:-]+", scalar) or yaml.safe_load(scalar) != scalar
+            ):
+                scalar = json.dumps(value, ensure_ascii=False)
+            if not self._replace_in_lines(lines, path.split("."), scalar):
                 return False
 
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-
-        self.reload()
+        content = "".join(lines)
+        parsed = self._parse(content)
+        for key, expected in updates.items():
+            node = parsed
+            for part in key.split("."):
+                node = node[part]
+            if node != expected:
+                return False
+        atomic_text(config_path, content)
+        self._data = parsed
         return True
 
     def _replace_in_lines(self, lines: list, keys: list, new_value: str) -> bool:
@@ -219,8 +267,9 @@ class Config:
                 if key_part == target_key:
                     # 保留行内注释
                     comment = ""
-                    if "#" in line:
-                        comment = "  " + line[line.index("#"):].rstrip("\n")
+                    match = re.search(r"\s+#.*$", line)
+                    if match and not line[:match.start()].count('"') % 2:
+                        comment = "  " + match.group().strip()
                     lines[i] = f"{target_indent}{target_key}: {new_value}{comment}\n"
                     return True
 

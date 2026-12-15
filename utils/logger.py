@@ -32,7 +32,7 @@ class RobustTimedRotatingFileHandler(TimedRotatingFileHandler):
 
 # ========== 全局配置 ==========
 from utils.config import get_app_root
-LOG_DIR = os.path.join(get_app_root(), "data", "inspection_logs")
+LOG_DIR = os.path.join(os.environ.get("OA_DATA_DIR") or os.path.join(get_app_root(), "data"), "inspection_logs")
 os.makedirs(LOG_DIR, exist_ok=True)  # 确保日志目录存在
 
 # 日志格式（text 模式）：时间 | 级别 | 模块名 | 消息内容
@@ -63,7 +63,7 @@ class JsonFormatter(logging.Formatter):
         if trace_id:
             payload["trace_id"] = trace_id
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            payload["exc"] = record.exc_text or self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -87,15 +87,22 @@ class RedactionFilter(logging.Filter):
         self._secrets = [s for s in secrets if len(s) >= _MIN_SECRET_LENGTH]
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not self._secrets:
-            return True
+        current_key = os.environ.get("OA_LLM_API_KEY")
         try:
             message = record.getMessage()
         except Exception:  # noqa: BLE001 - 异常记录不因脱敏逻辑反过来打崩日志
             return True
         redacted = message
-        for secret in self._secrets:
+        for secret in (*self._secrets, current_key):
+            if not secret:
+                continue
             redacted = redacted.replace(secret, "***")
+        if record.exc_info:
+            formatted = logging.Formatter().formatException(record.exc_info)
+            for secret in (*self._secrets, current_key):
+                if secret:
+                    formatted = formatted.replace(secret, "***")
+            record.exc_text = formatted
         if redacted != message:
             record.msg = redacted
             record.args = ()

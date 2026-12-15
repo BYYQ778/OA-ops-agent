@@ -369,7 +369,6 @@ def scan_log_file(file_path: str) -> str:
 
 LOG_ANALYSIS_TOOLS = [
     analyze_log_content,
-    scan_log_file,
 ]
 
 # ========== Agent 系统提示词 ==========
@@ -421,7 +420,7 @@ class LogAnalysisAgent:
             base_url=llm_base_url,
             model=llm_model,
             temperature=0.2,
-            max_tokens=2048,
+            max_tokens=2048, timeout=45, max_retries=1,
         )
 
         self.agent = create_agent(
