@@ -64,6 +64,12 @@ server_out.log
 
 # Internal docs (not for public release)
 OA运维Agent项目全流程文档*.docx
+/docs/交接文档.txt
+/docs/优化清单-GitHub十万星目标.md
+/docs/会话记忆_桌面版与绿色版.md
+/docs/同步清单.md
+/docs/离线部署说明.txt
+/docs/维护日志.txt
 data/inspection_logs/
 data/knowledge_graph/
 data/uploads/
