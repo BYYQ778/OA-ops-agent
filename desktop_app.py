@@ -1,23 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-OA运维智能Agent — 桌面版启动器 (PyWebView)
-==========================================
-双击桌面图标 -> 弹出原生应用窗口（Edge WebView2 内核），无浏览器、无控制台黑框。
+OA运维智能Agent — 桌面版启动器
+================================
+双击桌面图标 -> 立即显示本地服务管理小窗口，服务就绪后打开工作台。
+--isolated-edge 使用当前用户的 OA 专用 Edge 配置。未指定时沿用系统默认浏览器。
+--project-backend 让系统 Python 管理窗口，项目 env_new 负责运行后端。
+默认不再创建独立的 Edge 应用窗口，避免 Edge 渲染沙箱、权限提示和白屏带来的兼容性问题。
+小窗口提供：打开工作台、最小化、退出服务（关闭窗口同样会停止本次启动的服务）。
+
+如设置 OA_DESKTOP_ENGINE=webview，仍可使用旧 PyWebView 壳做兼容验证。
 
 支持两种运行方式：
   源码运行:   python desktop_app.py / pythonw desktop_app.py
   PyInstaller: 打包后的 OA运维Agent.exe（数据/配置/日志在 exe 同目录）
 
 架构（进程隔离，避免 GUI 与 torch/onnxruntime 原生库冲突）：
-  - 主进程：只跑 PyWebView 窗口（轻量）
+  - 主进程：启动后端、等待健康检查、显示服务管理窗口并用默认浏览器打开工作台
   - 后端进程：自我派生（--backend 参数），运行 uvicorn + 全部 AI 依赖
   源码模式下后端子进程 = pythonw desktop_app.py --backend
   打包模式下后端子进程 = OA运维Agent.exe --backend
 
 特性:
-    - 端口复用（服务已运行则直接开窗，不重复启动后端）
-    - 启动画面轮询 /api/health，就绪后载入主界面
-    - 关闭窗口 = 优雅退出（终止后端子进程、释放端口）
+    - 单实例保护：重复双击只激活已有服务窗口，不会重复启动后台
+    - 启动小窗立即显示进度，支持最小化和取消启动
+    - 就绪后使用系统默认浏览器打开工作台，并轮询健康检查
+    - 关闭窗口 / 退出服务 = 优雅退出（通过父管道通知后端退出并确认端口释放）
     - 首次运行自动从内置资源生成 config.yaml / .env.example
     - 日志: data/desktop.log（桌面壳）、data/backend.log（后端/控制台输出）
 """
@@ -28,6 +35,7 @@ import time
 import socket
 import logging
 import subprocess
+import threading
 import urllib.request
 
 # ========== 路径与冻结环境 ==========
@@ -121,12 +129,14 @@ PORT = _read_port()
 BASE_URL = "http://127.0.0.1:%d" % PORT
 HEALTH_URL = BASE_URL + "/api/health"
 START_TIMEOUT = 180          # 后端就绪最长等待（秒）
+MANAGER_WINDOW_TITLE = "OA 智能运维 · 本地服务"
 
 # 本地健康检查强制绕过系统代理（避免代理干扰 localhost 探测）
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 _backend_proc = None
 _closed = False
+_instance_mutex = None
 
 
 def log_tail(n=30):
@@ -160,60 +170,662 @@ def health_status():
     return None
 
 
-def health_ok():
-    try:
-        with _OPENER.open(HEALTH_URL, timeout=2) as r:
-            return r.status == 200
-    except Exception:  # noqa: BLE001
-        return False
+_UNSET = object()
+
+
+def health_ok(status=_UNSET):
+    """health 的 version/kb_state 校验，避免把其他监听 7860 的程序当成本服务。"""
+    if status is _UNSET:
+        status = health_status()
+    return (
+        isinstance(status, dict)
+        and status.get("status") == "ok"
+        and bool(status.get("version"))
+        and status.get("kb_state") in ("loading", "ready", "unavailable")
+    )
+
+
+def service_ready(status=_UNSET) -> bool:
+    """服务可用且知识库结束加载（ready 或明确 unavailable）后才自动打开工作台。"""
+    if status is _UNSET:
+        status = health_status()
+    return health_ok(status) and status.get("kb_state") in ("ready", "unavailable")
+
+
+class StartupCancelled(Exception):
+    """用户在启动过程中取消。"""
+
+
+def wait_for_service(
+    timeout: float,
+    interval: float = 0.5,
+    probe=None,
+    clock=None,
+    sleep=None,
+) -> bool:
+    """轮询后端健康接口，只有服务真正可用时才返回 True。"""
+    probe = probe or health_ok
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    deadline = clock() + max(0.0, float(timeout))
+    while True:
+        if _backend_proc is not None and _backend_proc.poll() is not None:
+            raise RuntimeError("后端启动时已退出，请查看 data/backend.log。")
+        if probe():
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(interval)
 
 
 def _backend_cmd():
     """后端子进程命令：打包=exe --backend；源码=python desktop_app.py --backend。"""
     if FROZEN:
         return [sys.executable, "--backend"]
-    return [sys.executable, os.path.abspath(__file__), "--backend"]
+    # 与快捷方式保持相同的解释器隔离，避免宿主 PYTHONPATH 覆盖项目依赖。
+    python = sys.executable
+    if "--project-backend" in sys.argv:
+        python = os.path.join(APP_DIR, "env_new", "Scripts", "pythonw.exe")
+        if not os.path.isfile(python):
+            raise FileNotFoundError(f"未找到项目后端解释器：{python}")
+    return [python, "-E", "-s", "-X", "utf8", os.path.abspath(__file__), "--backend"]
 
 
-def start_backend():
-    """启动后端子进程；若服务已在运行（含正在启动中）则等待就绪后复用。"""
+def start_backend(cancel_event=None) -> bool:
+    """启动后端子进程；返回 True 表示本次新启动，False 表示复用已有健康服务。"""
     global _backend_proc
+    if cancel_event is not None and cancel_event.is_set():
+        raise StartupCancelled()
     if port_in_use(PORT):
         log.info("端口 %d 已有进程监听，等待服务就绪以便复用...", PORT)
         for _ in range(40):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StartupCancelled()
             if health_ok():
                 log.info("检测到服务已在运行 (端口 %s)，直接复用", PORT)
-                return
+                return False
             time.sleep(0.5)
         raise RuntimeError("端口 %d 已被其他程序占用，无法启动本系统服务" % PORT)
-    log.info("启动后端子进程: %s", _backend_cmd())
-    _backend_log = open(os.path.join(APP_DIR, "data", "backend.log"), "ab", buffering=0)
-    _backend_env = dict(os.environ)
-    _backend_env["PYTHONIOENCODING"] = "utf-8"
-    _backend_proc = subprocess.Popen(
-        _backend_cmd(),
-        cwd=APP_DIR,
-        env=_backend_env,
-        stdout=_backend_log,
-        stderr=subprocess.STDOUT,
-    )
+    command = [*_backend_cmd(), "--parent-pipe"]
+    log.info("启动后端子进程: %s", command)
+    with open(os.path.join(APP_DIR, "data", "backend.log"), "ab", buffering=0) as stream:
+        _backend_proc = subprocess.Popen(
+            command,
+            cwd=APP_DIR,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            stdin=subprocess.PIPE,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+        )
     log.info("后端子进程已启动 (PID=%s)", _backend_proc.pid)
+    return True
 
 
-def stop_backend():
-    """终止本进程启动的后端子进程（复用场景下不动作）。"""
-    global _backend_proc
-    if _backend_proc is not None:
-        log.info("正在停止后端...")
+def _terminate_process_tree(proc) -> None:
+    """仅在后端没有通过父管道退出时，结束本次启动的整个后端进程树。"""
+    if os.name == "nt":
         try:
-            _backend_proc.terminate()
-            _backend_proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("taskkill 结束后端进程树失败: %s", exc)
+    try:
+        proc.terminate()
+    except OSError as exc:
+        log.warning("终止后端进程失败: %s", exc)
+
+
+def _wait_port_released(timeout: float = 5.0, interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout
+    while port_in_use(PORT):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
+
+
+def stop_backend(timeout: float = 8.0) -> bool:
+    """先关闭父管道让后端自行优雅退出，超时才结束后端进程树，并确认端口释放。"""
+    global _backend_proc
+    proc = _backend_proc
+    if proc is None:
+        return True
+    log.info("正在停止后端...")
+    try:
+        if proc.stdin is not None:
             try:
-                _backend_proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+                proc.stdin.close()
+            except OSError as exc:
+                log.warning("关闭后端父管道时出错: %s", exc)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("后端未在 %.0f 秒内正常退出，结束本次启动的后端进程树", timeout)
+            _terminate_process_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                log.error("后端进程仍未退出 (PID=%s)", getattr(proc, "pid", "?"))
+    except OSError as exc:
+        log.warning("等待后端退出时出错: %s", exc)
+    released = _wait_port_released()
+    if released:
         _backend_proc = None
+        log.info("后端已退出，端口 %d 已释放", PORT)
+    else:
+        log.error("后端已结束但端口 %d 仍被占用，请检查 data/backend.log", PORT)
+    return released
+
+
+def _isolated_edge() -> bool:
+    return os.name == "nt" and "--isolated-edge" in sys.argv
+
+
+def _open_isolated_edge(url: str) -> None:
+    """仅使用 OA 的用户目录，避免请求被交给其他权限级别的个人浏览器实例。"""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local or not os.path.isabs(local):
+        raise OSError("未找到当前用户的本地应用目录")
+    profile = os.path.join(local, "OAOpsAgent", "Edge-Desktop")
+    for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = os.environ.get(key)
+        if not base or not os.path.isabs(base):
+            continue
+        edge = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+        if os.path.isfile(edge):
+            os.makedirs(profile, exist_ok=True)
+            arguments = subprocess.list2cmdline([
+                f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", url,
+            ])
+            os.startfile(edge, arguments=arguments, cwd=os.path.dirname(edge))
+            return
+    raise FileNotFoundError("未找到 Microsoft Edge")
+
+
+def open_workbench() -> bool:
+    """返回是否成功提交打开请求。系统接受请求不代表页面已渲染。"""
+    url = BASE_URL + "/"
+    try:
+        if _isolated_edge():
+            _open_isolated_edge(url)
+        elif os.name == "nt":
+            os.startfile(url)  # type: ignore[attr-defined]
+        else:
+            import webbrowser
+
+            if not webbrowser.open(url, new=2):
+                return False
+    except OSError:
+        log.exception("无法请求浏览器打开 %s", url)
+        return False
+    log.info("已向%s提交工作台地址 %s", "OA 专用 Edge" if _isolated_edge() else "默认浏览器", url)
+    return True
+
+
+def _instance_mutex_name(port: int | None = None) -> str:
+    return "Local\\OAOpsAgentDesktopManager-%d" % (PORT if port is None else port)
+
+
+def acquire_instance_mutex(port: int | None = None) -> bool:
+    """当前登录会话内只允许一个桌面服务管理窗口。"""
+    global _instance_mutex
+    if os.name != "nt":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, _instance_mutex_name(port))
+    if not handle:
+        log.warning("无法创建单实例锁 (GetLastError=%s)，跳过单实例保护", ctypes.get_last_error())
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _instance_mutex = handle
+    return True
+
+
+def release_instance_mutex() -> None:
+    global _instance_mutex
+    if _instance_mutex is not None and os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(_instance_mutex)
+    _instance_mutex = None
+
+
+def _find_manager_window() -> int:
+    if os.name != "nt":
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    hwnd = user32.FindWindowW(None, MANAGER_WINDOW_TITLE)
+    return int(hwnd or 0)
+
+
+def activate_existing_manager() -> bool:
+    """把已存在的小窗口从最小化恢复并带到前台。"""
+    if os.name != "nt":
+        return False
+    hwnd = _find_manager_window()
+    if not hwnd:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+    else:
+        user32.ShowWindow(hwnd, 5)   # SW_SHOW
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def claim_manager_instance(timeout: float = 10.0) -> str:
+    """返回 acquired（本次获得锁）、activated（已有窗口被激活）或 timeout。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        if acquire_instance_mutex():
+            return "acquired"
+        if activate_existing_manager():
+            return "activated"
+        if time.monotonic() >= deadline:
+            return "timeout"
+        time.sleep(0.2)
+
+
+class ServiceManagerUI:
+    """本地服务管理小窗口。Tk 只在主线程操作，后台线程负责启动探测和退出。"""
+
+    def __init__(
+        self,
+        root,
+        *,
+        start_service=None,
+        stop_service=None,
+        health_probe=None,
+        browser_opener=None,
+        timeout=START_TIMEOUT,
+    ):
+        self.root = root
+        self._start_service = start_service or start_backend
+        self._stop_service = stop_service or stop_backend
+        self._health_probe = health_probe or health_status
+        self._browser_opener = browser_opener or open_workbench
+        self.timeout = timeout
+        self._cancel_event = threading.Event()
+        self._started_at = time.monotonic()
+        self._state = "starting"
+        self._owns_service = False
+        self._observed_kb_state = None
+        self._outcome = None
+        self._stop_outcome = None
+        self._build()
+        threading.Thread(target=self._start_worker, daemon=True, name="oa-manager-start").start()
+        self.root.after(100, self._poll)
+
+    def _build(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        bg = "#ffffff"
+        root = self.root
+        root.title(MANAGER_WINDOW_TITLE)
+        root.configure(background=bg)
+        root.resizable(False, False)
+        icon = os.path.join(BUNDLE_DIR, "oa_agent.ico")
+        if os.path.isfile(icon):
+            try:
+                root.iconbitmap(icon)
+            except tk.TclError:
+                log.warning("设置管理窗口图标失败", exc_info=True)
+        style = ttk.Style(root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        style.configure("Manager.TButton", padding=(14, 5))
+
+        body = tk.Frame(root, background=bg, padx=30, pady=24)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body, text="OA 智能运维 Agent", background=bg, foreground="#111827",
+            font=("Microsoft YaHei UI", 15, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, text="本地服务工作台", background=bg, foreground="#6b7280",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(2, 16))
+        status_row = tk.Frame(body, background=bg)
+        status_row.pack(fill="x")
+        self.dot_label = tk.Label(
+            status_row, text="●", background=bg, foreground="#d97706",
+            font=("Microsoft YaHei UI", 12),
+        )
+        self.dot_label.pack(side="left")
+        self.status_label = tk.Label(
+            status_row, text="正在启动本地服务…", background=bg, foreground="#111827",
+            font=("Microsoft YaHei UI", 11, "bold"), anchor="w",
+        )
+        self.status_label.pack(side="left", padx=(6, 0))
+        self.detail_label = tk.Label(
+            body, text="", background=bg, foreground="#4b5563", justify="left", anchor="w",
+            wraplength=430, font=("Microsoft YaHei UI", 10),
+        )
+        self.detail_label.pack(anchor="w", fill="x", pady=(10, 12))
+        self.progress = ttk.Progressbar(body, mode="indeterminate", length=430)
+        self.progress.pack(fill="x", pady=(0, 14))
+        self.button_bar = tk.Frame(body, background=bg)
+        self.button_bar.pack(fill="x", pady=(4, 0))
+        self.open_button = ttk.Button(
+            self.button_bar, text="打开工作台", command=self._on_open_workbench, style="Manager.TButton",
+        )
+        self.minimize_button = ttk.Button(
+            self.button_bar, text="最小化", command=self._minimize, style="Manager.TButton",
+        )
+        self.exit_button = ttk.Button(
+            self.button_bar, text="取消启动", command=self._on_exit_button, style="Manager.TButton",
+        )
+        self.exit_button.pack(side="right")
+        self.minimize_button.pack(side="right", padx=(0, 8))
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.update_idletasks()
+        width = root.winfo_reqwidth()
+        height = root.winfo_reqheight()
+        x = max(0, (root.winfo_screenwidth() - width) // 2)
+        y = max(0, (root.winfo_screenheight() - height) // 2)
+        root.geometry(f"+{x}+{y}")
+        self.progress.start(12)
+        self._show_starting()
+
+    def _set_status(self, text, color):
+        self.status_label.configure(text=text)
+        self.dot_label.configure(foreground=color)
+
+    def _show_starting(self):
+        self._set_status("正在启动本地服务…", "#d97706")
+        self.detail_label.configure(
+            text="首次启动需要加载本地知识库，通常约 20–40 秒。\n"
+                 "可以最小化此窗口；关闭窗口或点击「取消启动」会取消本次启动。"
+        )
+        self.minimize_button.configure(state="normal")
+        self.exit_button.configure(text="取消启动", state="normal")
+
+    def _show_running(self, browser_opened):
+        self._state = "running"
+        self.progress.stop()
+        self.progress.pack_forget()
+        self._set_status("本地服务运行中", "#16a34a")
+        self.open_button.pack(side="left")
+        self.minimize_button.configure(state="normal")
+        self.exit_button.configure(
+            text="退出服务" if self._owns_service else "关闭窗口", state="normal",
+        )
+        self._show_running_detail(browser_opened)
+
+    def _show_running_detail(self, browser_opened):
+        url = BASE_URL + "/"
+        if self._owns_service:
+            lifecycle = "服务正在后台运行，最小化本窗口不会停止服务。\n关闭本窗口或点击「退出服务」会停止本地服务。"
+        else:
+            lifecycle = "检测到本地服务已经在运行，本次直接复用，没有重复启动后台。\n关闭本窗口不会停止这个已有服务。"
+        if browser_opened:
+            browser = "OA 专用 Edge" if _isolated_edge() else "默认浏览器"
+            lead = f"已请求{browser}打开工作台。如未显示，请点击「打开工作台」或访问下方地址。"
+        else:
+            lead = "本地服务已就绪，但自动打开浏览器失败，请点击「打开工作台」或手动访问下方地址。"
+        self.detail_label.configure(text=f"{lead}\n{url}\n\n{lifecycle}")
+
+    def _safe_open_browser(self) -> bool:
+        try:
+            return bool(self._browser_opener())
+        except Exception:  # noqa: BLE001
+            log.exception("打开工作台失败")
+            return False
+
+    def _on_open_workbench(self):
+        if self._state != "running":
+            return
+        self._show_running_detail(self._safe_open_browser())
+
+    def _minimize(self):
+        if self._state != "closed":
+            self.root.iconify()
+
+    def _on_ready(self, status):
+        elapsed = time.monotonic() - self._started_at
+        log.info(
+            "本地服务已就绪 (kb_state=%s, %.1f 秒)，请求打开工作台",
+            (status or {}).get("kb_state"), elapsed,
+        )
+        opened = self._safe_open_browser()
+        self._show_running(opened)
+
+    def _start_worker(self):
+        try:
+            self._owns_service = bool(self._start_service(self._cancel_event))
+            if self._cancel_event.is_set():
+                self._outcome = ("cancelled", None)
+                return
+            deadline = time.monotonic() + self.timeout
+            while True:
+                if self._cancel_event.is_set():
+                    self._outcome = ("cancelled", None)
+                    return
+                proc = _backend_proc
+                if proc is not None and proc.poll() is not None:
+                    raise RuntimeError("后端启动时已退出，请查看 data/backend.log。")
+                status = self._health_probe()
+                if status is not None:
+                    self._observed_kb_state = status.get("kb_state") if isinstance(status, dict) else None
+                    if service_ready(status):
+                        self._outcome = ("ready", status)
+                        return
+                if time.monotonic() >= deadline:
+                    self._outcome = ("timeout", None)
+                    return
+                time.sleep(0.25)
+        except StartupCancelled:
+            self._outcome = ("cancelled", None)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("本地服务启动失败")
+            if _backend_proc is not None:
+                self._owns_service = True
+            self._outcome = ("error", str(exc))
+
+    def _show_start_failure(self, message):
+        self._state = "failed"
+        self.progress.stop()
+        self.progress.pack_forget()
+        self.open_button.pack_forget()
+        self.minimize_button.pack_forget()
+        self._set_status("启动失败", "#dc2626")
+        self.detail_label.configure(text=f"{message}\n\n请查看 data/desktop.log 和 data/backend.log。")
+        self.exit_button.configure(
+            text="退出服务" if self._owns_service else "关闭窗口", state="normal",
+        )
+        log.error("%s", message)
+
+    def _handle_start_outcome(self):
+        kind, payload = self._outcome
+        if kind == "ready":
+            self._on_ready(payload)
+        elif kind == "cancelled":
+            self._begin_stop()
+        elif kind == "timeout":
+            self._show_start_failure(
+                f"本地服务在 {int(self.timeout)} 秒内未完成启动。\n"
+                "请稍后重新双击桌面快捷方式，或检查 data/backend.log。"
+            )
+        else:
+            self._show_start_failure(f"本地服务启动失败：{payload}")
+
+    def _cancel_startup(self):
+        if self._state != "starting":
+            return
+        self._state = "cancelling"
+        self._cancel_event.set()
+        self._set_status("正在取消启动…", "#d97706")
+        self.detail_label.configure(text="正在停止本次启动的本地服务并释放端口，请稍候…")
+        self.minimize_button.configure(state="disabled")
+        self.exit_button.configure(state="disabled")
+        log.info("用户取消启动")
+
+    def _show_stopping(self):
+        self._set_status("正在停止本地服务…", "#d97706")
+        self.detail_label.configure(text="正在安全关闭本地服务并释放端口，请稍候…")
+        self.open_button.pack_forget()
+        self.minimize_button.configure(state="disabled")
+        self.exit_button.configure(state="disabled")
+        if not self.progress.winfo_ismapped():
+            self.progress.pack(fill="x", pady=(0, 14), before=self.button_bar)
+        self.progress.start(12)
+
+    def _stop_worker(self):
+        try:
+            if self._owns_service:
+                result = self._stop_service()
+                ok = result is not False
+                error = None if ok else f"后端可能仍未退出，或端口 {PORT} 仍被占用。"
+            else:
+                ok, error = True, None
+        except Exception as exc:  # noqa: BLE001
+            log.exception("停止本地服务失败")
+            ok, error = False, str(exc)
+        self._stop_outcome = (ok, error)
+
+    def _show_stop_failed(self, error):
+        self.progress.stop()
+        self.progress.pack_forget()
+        self._set_status("停止服务未完成", "#dc2626")
+        self.detail_label.configure(
+            text=f"{error or '无法确认本地服务是否已退出。'}\n"
+                 "请查看 data/desktop.log；可点击「重试退出」再次尝试。"
+        )
+        self.exit_button.configure(text="重试退出", state="normal")
+
+    def _begin_stop(self):
+        if self._state in ("stopping", "closed"):
+            return
+        self._state = "stopping"
+        self._stop_outcome = None
+        self._cancel_event.set()
+        self._show_stopping()
+        threading.Thread(target=self._stop_worker, daemon=True, name="oa-manager-stop").start()
+
+    def _on_exit_button(self):
+        if self._state == "starting":
+            self._cancel_startup()
+        elif self._state in ("running", "failed", "stop_failed"):
+            self._begin_stop()
+
+    def _on_close(self):
+        if self._state == "starting":
+            self._cancel_startup()
+        elif self._state in ("running", "failed", "stop_failed"):
+            self._begin_stop()
+
+    def _poll(self):
+        if self._state == "closed":
+            return
+        try:
+            if self._state == "starting":
+                if self._outcome is not None:
+                    self._handle_start_outcome()
+                else:
+                    elapsed = int(time.monotonic() - self._started_at)
+                    if self._observed_kb_state == "loading":
+                        text = f"正在加载本地知识库…（已等待 {elapsed} 秒）"
+                    else:
+                        text = f"正在启动本地服务…（已等待 {elapsed} 秒）"
+                    self.status_label.configure(text=text)
+            elif self._state == "cancelling":
+                if self._outcome is not None:
+                    self._begin_stop()
+            elif self._state == "stopping":
+                if self._stop_outcome is not None:
+                    ok, error = self._stop_outcome
+                    if ok:
+                        self._state = "closed"
+                        log.info("本地服务已退出，桌面管理窗口关闭")
+                        self.root.destroy()
+                        return
+                    self._state = "stop_failed"
+                    self._show_stop_failed(error)
+            if self._state != "closed":
+                self.root.after(100, self._poll)
+        except Exception:  # noqa: BLE001
+            log.exception("服务管理窗口刷新失败")
+            if self._state != "closed":
+                self.root.after(500, self._poll)
+
+
+def run_desktop_manager() -> int:
+    """桌面入口：单实例 Tk 服务管理窗口 + 系统默认浏览器。"""
+    claim = claim_manager_instance()
+    if claim == "activated":
+        log.info("已有本地服务管理窗口，已切换到前台，本次不启动第二个后台")
+        return 0
+    if claim != "acquired":
+        log.warning("已有实例持有单实例锁，但未能找到管理窗口")
+        show_error_message(
+            "OA 智能运维已在运行，但未找到本地服务窗口。\n"
+            "请稍候重试，或在任务栏查找「OA 智能运维 · 本地服务」。"
+        )
+        return 0
+    try:
+        try:
+            import tkinter as tk
+        except ImportError as exc:
+            log.exception("无法导入 tkinter")
+            show_error_message(f"无法创建本地服务窗口：{exc}")
+            return 1
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            log.exception("无法创建本地服务窗口")
+            show_error_message(f"无法创建本地服务窗口：{exc}")
+            return 1
+        try:
+            ServiceManagerUI(root)
+            root.mainloop()
+        finally:
+            if _backend_proc is not None:
+                log.warning("管理窗口退出时后端仍在运行，执行清理")
+                try:
+                    stop_backend()
+                except Exception:  # noqa: BLE001
+                    log.exception("清理本地服务失败")
+        return 0
+    finally:
+        release_instance_mutex()
 
 
 def _patch_window_icon():
@@ -416,7 +1028,24 @@ def on_closed():
     log.info("窗口已关闭")
 
 
-def main():
+def show_error_message(message: str) -> None:
+    """无 GUI 依赖的错误提示（启动失败时至少给用户明确反馈）。"""
+    log.error("%s", message)
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            str(message),
+            "OA运维Agent 启动失败",
+            0x10,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def main_webview():
     import webview
 
     _patch_window_icon()  # 窗口创建时即设置任务栏图标
@@ -444,11 +1073,33 @@ def main():
         )
     except Exception as e:  # noqa: BLE001
         log.error("webview 启动异常: %s", e)
-        import webbrowser
-        webbrowser.open(BASE_URL + "/")
+        stop_backend()
+        return run_desktop_manager()
     finally:
         stop_backend()
         log.info("桌面版已退出")
+    return 0
+
+
+def main():
+    engine = os.environ.get("OA_DESKTOP_ENGINE", "browser").strip().lower()
+    if engine == "webview":
+        return main_webview()
+    if "--shared-edge" in sys.argv:
+        log.info("已忽略旧版 --shared-edge 参数；当前使用系统默认浏览器 + 本地服务窗口")
+    return run_desktop_manager()
+
+
+def parent_pipe_open(fd: int) -> bool:
+    """Windows 上阻塞读取标准输入会让部分原生库的初始化一直等待。"""
+    import _winapi
+    import msvcrt
+
+    try:
+        _winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd), 0)
+    except BrokenPipeError:
+        return False
+    return True
 
 
 def run_backend_server():
@@ -459,7 +1110,24 @@ def run_backend_server():
         sys.exit(1)
     import uvicorn
     from ui.server import app as fastapi_app
-    uvicorn.run(fastapi_app, host="127.0.0.1", port=PORT, log_level="info")
+    server = uvicorn.Server(uvicorn.Config(
+        fastapi_app, host="127.0.0.1", port=PORT, log_level="info", timeout_graceful_shutdown=3,
+    ))
+    if "--parent-pipe" in sys.argv:
+        def watch_parent():
+            # pythonw 的虚拟环境启动器可能还会派生实际的 Python 进程。
+            # 关闭管道让运行 uvicorn 的进程自行退出，保留独立 --backend 的用法。
+            try:
+                if os.name == "nt":
+                    while parent_pipe_open(sys.stdin.fileno()):
+                        time.sleep(0.4)
+                else:
+                    sys.stdin.read(1)
+            finally:
+                server.should_exit = True
+
+        threading.Thread(target=watch_parent, daemon=True, name="desktop-parent").start()
+    server.run()
 
 
 if __name__ == "__main__":
@@ -470,13 +1138,4 @@ if __name__ == "__main__":
             log.error("后端进程异常退出: %s", e)
             raise
     else:
-        try:
-            main()
-        except Exception as e:  # noqa: BLE001
-            log.error("桌面版异常退出: %s", e)
-            try:
-                import webbrowser
-                webbrowser.open(BASE_URL + "/")
-            except Exception:  # noqa: BLE001
-                pass
-            raise
+        sys.exit(main())

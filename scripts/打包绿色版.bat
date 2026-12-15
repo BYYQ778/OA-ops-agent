@@ -1,4 +1,9 @@
 @echo off
+if /i not "%~1"=="/isolated" goto default_build
+cd /d "%~dp0.." || exit /b 1
+env_new\Scripts\python.exe scripts\build_portable.py
+exit /b %errorlevel%
+:default_build
 rem ============================================
 rem  OA运维智能Agent - 打包绿色版 exe
 rem  产物: dist\OA运维Agent\OA运维Agent.exe

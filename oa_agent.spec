@@ -72,9 +72,9 @@ hiddenimports += [
 ]
 hiddenimports = list(dict.fromkeys(hiddenimports))
 
-excludes = [# matplotlib 必须保留: cnstd.yolov7.plots 模块级 import matplotlib, 排除会导致冻结版 OCR 报 No module named 'matplotlib'
-    
-    "tkinter", "IPython", "jupyter", "jupyter_client",
+# matplotlib 用于 OCR，tkinter 用于默认的本地服务管理窗口，均需随包分发。
+excludes = [
+    "IPython", "jupyter", "jupyter_client",
     "pytest", "PyQt5", "PySide2", "magic_pdf", "gradio", "notebook",
     "streamlit", "modelscope",
     # 注意：ui/agents/utils 必须留在 PYZ 中（依赖分析 + app/ 被误删时的兜底）。
