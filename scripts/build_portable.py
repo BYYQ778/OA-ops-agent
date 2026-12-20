@@ -22,6 +22,7 @@ def build_environment(work: Path) -> dict[str, str]:
         os.environ, PYINSTALLER_CONFIG_DIR=str(work / "cache"),
         OA_DATA_DIR=str(state), OA_ENABLE_BACKGROUND_STARTUP="0", OA_CONFIG_READONLY="1",
         OA_LLM_API_KEY="", OA_SSH_PASSWORD="", OA_AUTH_PASSWORD="",
+        OA_CUSTOMER="", OA_PROJECT="", OA_ENVIRONMENT="",
         HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", ANONYMIZED_TELEMETRY="False",
         TEMP=str(temp), TMP=str(temp),
     )

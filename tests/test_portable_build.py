@@ -42,11 +42,13 @@ def test_default_config_loads_with_plain_yaml_and_expansion(monkeypatch) -> None
 def test_child_import_uses_workspace_local_state(tmp_path: Path, monkeypatch) -> None:
     original = tmp_path / "original"
     monkeypatch.setenv("OA_DATA_DIR", str(original))
+    monkeypatch.setenv("OA_CUSTOMER", "unrelated")
     work = tmp_path / "build"
     work.mkdir()
     env = build_environment(work)
     assert os.environ["OA_DATA_DIR"] == str(original)
     assert env["OA_ENABLE_BACKGROUND_STARTUP"] == "0"
+    assert not any(env[k] for k in ("OA_CUSTOMER", "OA_PROJECT", "OA_ENVIRONMENT"))
     assert Path(env["TMP"]).parent == work
     subprocess.run(
         [sys.executable, "-c", "from utils.database import db; assert db.is_ready(); db.close_all()"],
@@ -54,3 +56,24 @@ def test_child_import_uses_workspace_local_state(tmp_path: Path, monkeypatch) ->
     )
     assert (work / "isolated-data" / "oa_ops.db").is_file()
     assert not original.exists()
+
+
+def test_bundle_check_requires_committed_vector_and_migrations(tmp_path: Path):
+    import sqlite3
+    from scripts.check_graph_bundle import verify_database
+
+    (tmp_path / "runtime-tmp").mkdir()
+    (tmp_path / "chroma_db").mkdir()
+    path = tmp_path / "chroma_db/chroma.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.executescript("CREATE TABLE migrations(id INTEGER); CREATE TABLE embeddings(id INTEGER);")
+        with pytest.raises(AssertionError):
+            verify_database(tmp_path)
+        conn.execute("INSERT INTO migrations VALUES(1)")
+        conn.commit()
+        with pytest.raises(AssertionError):
+            verify_database(tmp_path)
+        conn.execute("INSERT INTO embeddings VALUES(1)")
+        conn.commit()
+        verify_database(tmp_path)
+    conn.close()

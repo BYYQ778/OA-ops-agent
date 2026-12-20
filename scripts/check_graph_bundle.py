@@ -3,14 +3,26 @@
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from contextlib import closing
 
 import httpx
 import yaml
+
+
+def verify_database(data):
+    """Verify the clean fixture on disk, after the packaged backend has exited."""
+    assert (data / "runtime-tmp").is_dir()
+    path = (data / "chroma_db/chroma.sqlite3").resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT count(*) FROM migrations").fetchone()[0] > 0
+        assert db.execute("SELECT count(*) FROM embeddings").fetchone() == (1,)
 
 
 def check(bundle, out):
@@ -83,6 +95,8 @@ def check(bundle, out):
             proc.terminate()
             proc.wait(timeout=10)
         print("backend exit", proc.returncode)
+    assert proc.returncode == 0
+    verify_database(target / "data")
 
 
 if __name__ == "__main__":
