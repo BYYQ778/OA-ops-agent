@@ -155,6 +155,28 @@ def test_kb_endpoints_report_unavailable_state(client, monkeypatch) -> None:
     assert _confirmed(client, "/api/kb/clear").json()["state"] == "unavailable"
 
 
+def test_kb_import_reports_database_failure(client, monkeypatch):
+    def fail():
+        raise RuntimeError("error returned from database: (code: 14) unable to open database file /private")
+
+    monkeypatch.setattr(server, "_kb_agent", None)
+    monkeypatch.setattr(server, "_kb_init_generation", None)
+    monkeypatch.setattr(server, "_kb_state", {"state": "loading", "error": None})
+    monkeypatch.setattr(server, "_build_kb_agent", fail)
+    response = client.post("/api/kb/import", files={"file": ("demo.txt", b"text")})
+    assert response.status_code == 503
+    assert response.json()["state"] == "unavailable"
+    assert "数据库" in response.json()["detail"]
+    assert "/private" not in response.text
+
+
+def test_kb_import_rejects_failed_result(client, fake_kb, monkeypatch):
+    monkeypatch.setattr(fake_kb, "import_document", lambda path: "[错误] 解析失败 /private")
+    response = client.post("/api/kb/import", files={"file": ("demo.txt", b"text")})
+    assert response.status_code == 422
+    assert "/private" not in response.text
+
+
 def test_kb_import_uploads_parses_and_cleans_up(client, fake_kb, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
 

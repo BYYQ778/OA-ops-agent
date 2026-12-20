@@ -90,7 +90,7 @@
 |GET|`/api/config/model`|viewer|
 |POST|`/api/config/save`|admin|
 |POST|`/api/kb/ask`|viewer|
-|POST|`/api/kb/import`|admin|
+|POST|`/api/kb/import`|admin，知识库未就绪返回 503（state、detail、result），文档导入失败返回 422|
 |GET|`/api/kb/list`|viewer|
 |GET|`/api/kb/stats`|viewer|
 |GET|`/api/kb/document/{doc_name}`|viewer|

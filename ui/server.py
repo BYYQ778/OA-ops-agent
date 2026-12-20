@@ -731,7 +731,13 @@ def get_kb_agent():
         logger.error("知识库Agent初始化失败: %s", e)
         with _kb_lock:
             if gen == _kb_generation:
-                _kb_state.update(state="unavailable", error="模型加载失败，请检查依赖与服务日志")
+                if "unable to open database file" in str(e).lower():
+                    error = "数据库无法打开，请检查数据目录、临时目录及写入权限"
+                elif "模型加载失败" in str(e):
+                    error = "模型加载失败，请检查依赖与服务日志"
+                else:
+                    error = "知识库初始化失败，请检查依赖与服务日志"
+                _kb_state.update(state="unavailable", error=error)
         return None
     finally:
         with _kb_lock:
@@ -769,7 +775,7 @@ def api_kb_import(file: UploadFile = File(...)):
     kb = get_kb_agent()
     if kb is None:
         state, msg = _kb_not_ready()
-        return {"state": state, "result": msg}
+        return JSONResponse({"state": state, "detail": msg, "result": msg}, status_code=503)
     from utils.ocr import SUPPORTED_IMAGE_EXTS
 
     safe_name = Path((file.filename or "").replace("\\", "/")).name
@@ -788,6 +794,8 @@ def api_kb_import(file: UploadFile = File(...)):
                 out.write(chunk)
         with _KB_MUTATION_LOCK:
             result = kb.import_document(str(file_path))
+    if isinstance(result, str) and result.startswith("[错误]"):
+        raise HTTPException(422, "导入未完成，请检查文档内容与服务日志")
     return {"result": result}
 
 @legacy_router.get("/api/kb/list")

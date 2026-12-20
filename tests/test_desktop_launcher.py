@@ -13,6 +13,21 @@ def _healthy(kb_state: str = "ready") -> dict:
     return {"status": "ok", "version": "3.0.1", "kb_state": kb_state}
 
 
+def test_portable_temp_follows_data_and_is_writable(monkeypatch, tmp_path):
+    import tempfile
+
+    monkeypatch.setattr(desktop_app, "FROZEN", True)
+    monkeypatch.setenv("OA_DATA_DIR", str(tmp_path))
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(key, "unusable")
+    monkeypatch.setattr(tempfile, "tempdir", "cached")
+    desktop_app._configure_backend_temp()
+    path = tmp_path / "runtime-tmp"
+    assert all(os.environ[k] == str(path) for k in ("TEMP", "TMP", "TMPDIR"))
+    with tempfile.NamedTemporaryFile() as f:
+        assert os.path.dirname(f.name) == str(path)
+
+
 def test_source_backend_ignores_injected_pythonpath(monkeypatch) -> None:
     monkeypatch.setattr(desktop_app, "FROZEN", False)
     command = desktop_app._backend_cmd()

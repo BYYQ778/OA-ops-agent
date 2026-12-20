@@ -38,6 +38,7 @@ def check(bundle, out):
         ANONYMIZED_TELEMETRY="False",
         OA_LLM_API_KEY="",
         OA_AUTH_PASSWORD="",
+        OA_CUSTOMER="", OA_PROJECT="", OA_ENVIRONMENT="",
     )
     proc = subprocess.Popen(
         [str(exe), "--backend", "--parent-pipe"],
@@ -66,6 +67,8 @@ def check(bundle, out):
             )
             print("import", resp.status_code, resp.text[:250], flush=True)
             resp.raise_for_status()
+            assert "文档导入成功" in resp.json()["result"], resp.text[:250]
+            assert client.get("/api/ready").json()["kb_state"] == "ready"
             stats = client.get("/api/kg/stats").json()
             assert stats.get("relations") == {"DEPENDS_ON": 1}, stats
             result = client.post("/api/kg/explore", data={"node_id": "*", "mode": "topology"}).json()["subgraph"]

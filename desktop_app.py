@@ -1102,12 +1102,28 @@ def parent_pipe_open(fd: int) -> bool:
     return True
 
 
+def _configure_backend_temp():
+    """Keep native Chroma migration scratch files on the portable data volume."""
+    if not FROZEN:
+        return
+    import tempfile
+
+    root = os.environ.get("OA_DATA_DIR") or os.path.join(APP_DIR, "data")
+    scratch = os.path.abspath(os.path.join(root, "runtime-tmp"))
+    os.makedirs(scratch, exist_ok=True)
+    with tempfile.TemporaryFile(dir=scratch):
+        pass
+    os.environ.update(TEMP=scratch, TMP=scratch, TMPDIR=scratch)
+    tempfile.tempdir = None
+
+
 def run_backend_server():
     """后端子进程模式：仅运行 uvicorn 服务（无 GUI）。"""
     log.info("后端模式启动 (port=%d)...", PORT)
     if FROZEN and not os.path.isdir(EXTERNAL_APP_DIR):
         log.error("缺少外置代码目录 app/（应位于 exe 同目录），请勿删除或移动该文件夹")
         sys.exit(1)
+    _configure_backend_temp()
     import uvicorn
     from ui.server import app as fastapi_app
     server = uvicorn.Server(uvicorn.Config(
