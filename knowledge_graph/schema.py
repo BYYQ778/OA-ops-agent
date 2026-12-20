@@ -80,9 +80,14 @@ class Fact(StrictModel):
 
 
 class Chunk(StrictModel):
+    deployment: str = Field(default="", pattern="^(?:[0-9a-f]{64})?$")
     uid: str = Field(min_length=1)
     source: str = Field(min_length=1)
     file_hash: str = Field(min_length=1)
     text: str = Field(min_length=1)
     section: str = ""
     page: int | None = None
+
+    @property
+    def storage_uid(self):
+        return f"{self.deployment}:{self.uid}" if self.deployment else self.uid

@@ -16,17 +16,20 @@ from .schema import Chunk, RELATIONS
 from .retriever import QueryMixin
 
 
-def node_id(kind, name):
-    return hashlib.sha256(f"{kind}:{canonical(name)}".encode()).hexdigest()[:24]
+def node_id(kind, name, scope):
+    return hashlib.sha256(json.dumps([scope, kind, canonical(name)]).encode()).hexdigest()[:24]
 
 
 def _insert(graph, fact, ref):
+    scope = ref.get("deployment") or "doc:" + hashlib.sha256(
+        json.dumps([ref["source"], ref["file_hash"]]).encode()
+    ).hexdigest()
     ids = []
     for kind, name in [(fact.subject_type, fact.subject), (fact.object_type, fact.object)]:
-        key = node_id(kind, name)
+        key = node_id(kind, name, scope)
         ids.append(key)
         if key not in graph:
-            graph.add_node(key, type=kind, name=name, sources=[], frequency=0, aliases=[], description="文档关系")
+            graph.add_node(key, type=kind, name=name, scope=scope, sources=[], frequency=0, aliases=[], description="文档关系")
         node = graph.nodes[key]
         node["frequency"] += 1
         for field, value in (("sources", ref["source"]), ("aliases", name)):
@@ -54,7 +57,8 @@ def _insert(graph, fact, ref):
 
 
 class Store(QueryMixin):
-    def __init__(self, folder):
+    def __init__(self, folder, deployment=""):
+        self.deployment = deployment
         self.storage_dir = str(folder)
         path = Path(folder)
         path.mkdir(parents=True, exist_ok=True)
@@ -84,8 +88,7 @@ class Store(QueryMixin):
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
-    @staticmethod
-    def _load(db):
+    def _load(self, db):
         from .schema import Fact
 
         graph = nx.MultiDiGraph()
@@ -109,6 +112,8 @@ class Store(QueryMixin):
             counts["chunks"] += 1
             counts["rejected"] += rejected
             ref = json.loads(meta)
+            if self.deployment and ref.get("deployment") != self.deployment:
+                raise ValueError("图谱与当前部署不符")
             for row in json.loads(rows):
                 _insert(graph, Fact.model_validate(row), ref)
                 counts["evidence"] += 1
@@ -127,13 +132,16 @@ class Store(QueryMixin):
 
     @staticmethod
     def digest(chunk):
-        return hashlib.sha256(chunk.model_dump_json().encode()).hexdigest()
+        exclude = set() if chunk.deployment else {"deployment"}
+        return hashlib.sha256(chunk.model_dump_json(exclude=exclude).encode()).hexdigest()
 
     def known(self):
         with closing(self.connect()) as db:
             return dict(db.execute("SELECT uid,digest FROM chunks UNION ALL SELECT uid,digest FROM pending"))
 
     def stage(self, chunk: Chunk, batch):
+        if self.deployment and chunk.deployment != self.deployment:
+            raise ValueError("分块与当前部署不符")
         checked = validate_rows([f.model_dump() for f in batch.facts], chunk.text)
         if checked.facts != batch.facts:
             raise ValueError("unverified fact")
@@ -142,7 +150,7 @@ class Store(QueryMixin):
             db.execute(
                 "INSERT OR REPLACE INTO pending VALUES(?,?,?,?,?,?)",
                 (
-                    chunk.uid,
+                    chunk.storage_uid,
                     chunk.source,
                     self.digest(chunk),
                     json.dumps(ref, ensure_ascii=False),
@@ -154,7 +162,7 @@ class Store(QueryMixin):
     def publish(self, chunks):
         def update(db):
             for chunk in chunks:
-                uid = chunk.uid
+                uid = chunk.storage_uid
                 db.execute("INSERT OR REPLACE INTO chunks SELECT * FROM pending WHERE uid=?", (uid,))
                 if db.execute("SELECT digest FROM chunks WHERE uid=?", (uid,)).fetchone() != (self.digest(chunk),):
                     raise ValueError("incomplete graph build")
@@ -164,29 +172,44 @@ class Store(QueryMixin):
 
     def reconcile(self, metadata):
         """Invalidate stale semantic evidence after an interrupted vector deletion."""
+        from utils.config import deployment_id
+
         live = {
-            (m["source"], m.get("chunk_uid") or f"{m['source']}#{m['chunk_index']}", m["file_hash"])
+            (self.deployment or deployment_id(m), m["source"],
+             m.get("chunk_uid") or f"{m['source']}#{m['chunk_index']}", m["file_hash"])
             for m in metadata
             if m and m.get("source") and m.get("file_hash") and (m.get("chunk_uid") or "chunk_index" in m)
         }
         with self.lock, closing(self.connect()) as db:
             missing = set()
-            for source, uid, ref in db.execute(
-                "SELECT source,uid,ref FROM chunks UNION ALL SELECT source,uid,ref FROM pending"
-            ):
-                if (source, uid, json.loads(ref)["file_hash"]) not in live:
-                    missing.add(source)
-            for name in missing:
-                self.remove_document(name)
+            for (raw,) in db.execute("SELECT ref FROM chunks UNION ALL SELECT ref FROM pending"):
+                ref = json.loads(raw)
+                site = ref.get("deployment", "")
+                if (site, ref["source"], ref["uid"], ref["file_hash"]) not in live:
+                    missing.add((site, ref["source"]))
+            for site, name in missing:
+                self._prune(name, site)
         return len(missing)
 
-    def _prune(self, source=None):
+    def _prune(self, source=None, deployment=None):
         def update(db):
+            if source is not None and deployment is None:
+                scopes = {json.loads(raw).get("deployment", "") for (raw,) in db.execute(
+                    "SELECT ref FROM chunks WHERE source=? UNION ALL SELECT ref FROM pending WHERE source=?",
+                    (source, source),
+                )}
+                if len(scopes) > 1:
+                    raise ValueError("同名文档属于多个部署，需指定部署")
             for table in ("chunks", "pending"):
                 if source is None:
                     db.execute(f"DELETE FROM {table}")
+                elif deployment is not None:
+                    db.execute(f"DELETE FROM {table} WHERE source=? AND COALESCE(json_extract(ref,'$.deployment'),'')=?",
+                               (source, deployment))
                 else:
                     db.execute(f"DELETE FROM {table} WHERE source=?", (source,))
+            if deployment:
+                return
             nodes, edges = json.loads(db.execute("SELECT payload FROM legacy").fetchone()[0])
 
             def keep(attrs):
@@ -204,8 +227,8 @@ class Store(QueryMixin):
 
         self._commit(update)
 
-    def remove_document(self, source):
-        self._prune(source)
+    def remove_document(self, source, deployment=None):
+        self._prune(source, deployment)
 
     def clear(self):
         self._prune()

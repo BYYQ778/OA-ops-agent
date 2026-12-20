@@ -115,7 +115,8 @@ def doc(name="a", text="OA依赖MySQL。", index=1):
     return SimpleNamespace(
         page_content=text,
         metadata=dict(
-            file_hash=name, source=name, chunk_index=index, section="运行", page=4, chunk_uid=f"{name}:{index}"
+            file_hash=name, source=name, chunk_index=index, section="运行", page=4, chunk_uid=f"{name}:{index}",
+            customer="demo", project="oa", environment="test",
         ),
     )
 

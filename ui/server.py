@@ -33,7 +33,7 @@ from agents.db_inspector import check_mysql_status, check_redis_status, show_mys
 from agents.security_audit import audit_ssh_config, check_failed_logins, audit_firewall_rules, check_listening_ports, audit_cron_jobs
 from utils.logger import get_logger
 from utils.execution import invoke_read
-from utils.config import atomic_text, config as app_config
+from utils.config import atomic_text, config as app_config, data_override
 from utils.database import db
 from utils.scheduler import InspectionScheduler
 from utils.dashboard import dashboard_manager
@@ -783,7 +783,7 @@ def api_kb_import(file: UploadFile = File(...)):
     if (Path(safe_name).suffix.lower() not in allowed or ":" in safe_name or len(safe_name) > 200
             or Path(safe_name).is_reserved() or any(ord(c) < 32 for c in safe_name)):
         raise HTTPException(422, "不支持的文件名或格式")
-    uploads = Path(os.environ.get("OA_DATA_DIR") or "data") / "uploads"
+    uploads = Path(data_override() or "data") / "uploads"
     uploads.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=uploads) as folder:
         file_path = Path(folder) / safe_name
@@ -1042,10 +1042,12 @@ def api_kg_search(query: str = Form("", max_length=200), entity_type: str = Form
         )
     etype = entity_type if entity_type and entity_type != "all" else None
     results = store.search_nodes(query, entity_type=etype, limit=30)
+    stats = store.get_stats().copy()
+    stats.pop("storage_dir", None)
     return {
         "results": results,
         "total": len(results),
-        "stats": store.get_stats(),
+        "stats": stats,
     }
 
 

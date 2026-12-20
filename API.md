@@ -118,3 +118,4 @@
 mode 可选 all、semantic、topology、fault、impact。minimum 为 0 至 1 的最低抽取分，relation 为关系英文名。边中的 evidence 返回最多 5 条引文及文件、章节、页码、分块标识。anchor 为可选的配置段标题。
 `/api/kg/path` 支持同名 mode，路径不采纳历史共现。impact 反向穿过依赖边，返回的边仍保留原文方向。统计响应含 labels 和 relations。
 诊断报告的 meta.graph_hints 仅提供文档参考，不影响评分。
+服务端在启动时固定部署范围。未配置部署时不跨文档连接同名实体。路径端点遇到重名会返回空路径和错误提示，可从搜索结果核对 sources，再将 id 作为 source 或 target 传入。切换范围或从旧版升级后请重新搜索获取有效 ID。

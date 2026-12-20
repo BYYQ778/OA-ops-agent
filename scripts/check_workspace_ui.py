@@ -38,7 +38,7 @@ from knowledge_graph.extractor import Extractor
 store=Store(os.path.join(os.environ['OA_DATA_DIR'],'knowledge_graph'))
 texts=['OA依赖MySQL。','MySQL依赖Redis。','磁盘空间不足可能导致写入失败。','磁盘空间不足的排查方式是检查磁盘空间。']
 texts.extend(f'测试服务{i}系统依赖Oracle。' for i in range(70))
-Builder(store,Extractor()).build([SimpleNamespace(page_content=t,metadata=dict(file_hash=str(i),source=f'test{i}.md',chunk_index=1)) for i,t in enumerate(texts)])
+Builder(store,Extractor()).build([SimpleNamespace(page_content=t,metadata=dict(file_hash=str(i),source=f'test{i}.md',chunk_index=1,customer="demo",project="oa",environment="test")) for i,t in enumerate(texts)])
 backend.get_kb_agent=lambda:SimpleNamespace(kg_store=store)
 """
 
@@ -47,6 +47,10 @@ def check_graph(page, out):
     page.locator('[data-page="kb"]').click()
     page.locator("#kg-tab").click()
     page.wait_for_selector("#kg-relation option[value=MAY_CAUSE]",state="attached")
+    page.fill("#kg-search-query", "MySQL")
+    page.evaluate("kgSearch()")
+    page.locator(".kg-node-item code").first.wait_for()
+    assert "test0.md" in page.locator(".kg-node-item").first.inner_text()
     page.locator(".kg-tools button").first.click()
     page.wait_for_function("window._kgCurrentSubgraph?.edges.length===60 && !!window._kgNetwork")
     page.locator("#kg-next").click()

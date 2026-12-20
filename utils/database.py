@@ -29,7 +29,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
-from utils.config import config, get_app_root
+from utils.config import config, data_override, get_app_root
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -63,7 +63,7 @@ class Database:
 
         if db_path is None:
             configured_path = Path(config.get("database.sqlite_path", "data/oa_ops.db"))
-            data_dir = os.environ.get("OA_DATA_DIR")
+            data_dir = data_override()
             if data_dir:
                 db_path = Path(data_dir) / configured_path.name
             elif configured_path.is_absolute():

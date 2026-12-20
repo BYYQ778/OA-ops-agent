@@ -31,8 +31,8 @@ class RobustTimedRotatingFileHandler(TimedRotatingFileHandler):
 
 
 # ========== 全局配置 ==========
-from utils.config import get_app_root
-LOG_DIR = os.path.join(os.environ.get("OA_DATA_DIR") or os.path.join(get_app_root(), "data"), "inspection_logs")
+from utils.config import data_override, get_app_root
+LOG_DIR = os.path.join(data_override() or os.path.join(get_app_root(), "data"), "inspection_logs")
 os.makedirs(LOG_DIR, exist_ok=True)  # 确保日志目录存在
 
 # 日志格式（text 模式）：时间 | 级别 | 模块名 | 消息内容

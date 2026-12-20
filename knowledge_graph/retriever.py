@@ -107,10 +107,8 @@ class QueryMixin(ABC):
         def lookup(q):
             if q in view:
                 return q
-            return next(
-                (n["id"] for n in self.search_nodes(q) if n["id"] in view and canonical(n["name"]) == canonical(q)),
-                None,
-            )
+            matches = [n for n in view if canonical(g.nodes[n]["name"]) == canonical(q)]
+            return matches[0] if len(matches) == 1 else None
 
         a, b = lookup(source), lookup(target)
         try:
@@ -124,7 +122,7 @@ class QueryMixin(ABC):
                 edges=[view[u][v]["edge"] for u, v in zip(ids, ids[1:])],
             )
         except (nx.NodeNotFound, nx.NetworkXNoPath):
-            return dict(error="未找到有原文证据的有向路径", path=[], length=-1)
+            return dict(error="未找到唯一且有原文证据的有向路径，同名实体请使用节点 ID", path=[], length=-1)
 
     def related(self, query, depth=2, dense_ids=()):
         q = canonical(query)
@@ -144,7 +142,8 @@ class QueryMixin(ABC):
             for a, b, d in g.edges(data=True):
                 if any(ref["uid"] == best for ref in d["evidence"]):
                     seeds.append((True, 0, a))
-                    break
+        if len({g.nodes[node]["scope"] for _, _, node in seeds}) != 1:
+            return []
         rows = {}
         for _, _, node in sorted(seeds)[:3]:
             for edge in walk(g, node, max(1, min(depth, 3)), limit=30):

@@ -2,9 +2,15 @@ from .extractor import candidate_sentences, extract_group
 from .schema import Chunk
 
 
-def as_chunk(doc):
+def as_chunk(doc, deployment=""):
+    from utils.config import deployment_id
+
     m = doc.metadata
+    explicit = deployment_id(m)
+    if deployment and explicit and deployment != explicit:
+        raise ValueError("文档部署与当前实例不符")
     return Chunk(
+        deployment=deployment or explicit,
         uid=m.get("chunk_uid") or f"{m['source']}#{m['chunk_index']}",
         source=m["source"],
         file_hash=m["file_hash"],
@@ -19,17 +25,18 @@ class Builder:
         self.store, self.extractor = store, extractor
 
     def build(self, documents, progress=None):
-        chunks = [as_chunk(doc) for doc in documents]
-        if len({c.uid for c in chunks}) != len(chunks):
+        chunks = [as_chunk(doc, self.store.deployment) for doc in documents]
+        if len({c.storage_uid for c in chunks}) != len(chunks):
             raise ValueError("ambiguous chunk ids")
         with self.store.lock:
             known = self.store.known()
-            todo = [c for c in chunks if known.get(c.uid) != self.store.digest(c)]
+            todo = [c for c in chunks if known.get(c.storage_uid) != self.store.digest(c)]
             total = len(todo)
             while todo:
                 group = [todo.pop(0)]
                 size = sum(map(len, candidate_sentences(group[0].text)))
-                while todo and todo[0].file_hash == group[0].file_hash and len(group) < 12:
+                while (todo and todo[0].file_hash == group[0].file_hash
+                       and todo[0].deployment == group[0].deployment and len(group) < 12):
                     size += sum(map(len, candidate_sentences(todo[0].text)))
                     if size > 900:
                         break

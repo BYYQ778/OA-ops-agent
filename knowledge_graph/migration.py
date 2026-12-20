@@ -51,7 +51,8 @@ def main():
             max_completion_tokens=1550,
         )
     )
-    store = Store(args.output)
+    from utils.config import DEPLOYMENT
+    store = Store(args.output, deployment=DEPLOYMENT)
     Builder(store, Extractor(model)).build(docs, lambda i, n: print(f"{i}/{n}", flush=True))
     print(json.dumps(store.get_stats(), ensure_ascii=False))
     if store.get_stats()["chunks"] != len(docs):

@@ -34,7 +34,8 @@ def dependencies(work):
     p.build_index(corpus)
     graph = Store(work / "chain-graph")
     Builder(graph, Extractor()).build(
-        [SimpleNamespace(page_content=t, metadata=m) for _, t, m in p._corpus_snapshot()[1]]
+        [SimpleNamespace(page_content=t, metadata=dict(m, customer="demo", project="oa", environment="test"))
+         for _, t, m in p._corpus_snapshot()[1]]
     )
 
     def score():

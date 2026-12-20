@@ -158,6 +158,21 @@ function switchKBSubTab(sub, btn) {
 
 // ============ Knowledge Graph Explorer ============
 
+async function kgCopyNodeId(button) {
+  const code = button.previousElementSibling;
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    showToast('已复制节点 ID，可粘贴到路径查询');
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    showToast('已选中节点 ID，请手动复制');
+  }
+}
+
 function kgSearch() {
   var q = document.getElementById('kg-search-query').value.trim();
   var t = document.getElementById('kg-search-type').value;
@@ -172,12 +187,17 @@ function kgSearch() {
       container.innerHTML = '<div class="cmd-no-results"><p>未找到匹配的实体</p></div>';
       return;
     }
-    var h = '<div style="font-size:12px;color:#8b8fa3;margin-bottom:8px;">找到 ' + r.total + ' 个实体</div>';
+    var h = '<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">找到 ' + r.results.length + ' 个实体，遇到同名实体可按来源选择节点 ID 查询路径。</div>';
     r.results.forEach(function(node) {
+      const sources = Array.isArray(node.sources) ? node.sources.join('、') : '';
       h += '<div class="kg-node-item" style="display:flex;align-items:center;gap:10px;padding:8px 12px;margin:4px 0;background:var(--bg-secondary);border-radius:6px;cursor:pointer;" onclick="kgExplore(\'' + jsQuoteAttr(node.id) + '\')" title="点击探索邻居">';
       h += '<span class="kg-type-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:var(--blue-100);color:var(--blue-700);white-space:nowrap;">' + escapeHtml(node.type) + '</span>';
-      h += '<strong style="flex:1;">' + escapeHtml(node.name) + '</strong>';
-      h += '<span style="font-size:11px;color:#8b8fa3;">' + (node.frequency || 1) + '次</span>';
+      h += '<div style="flex:1;min-width:0;overflow-wrap:anywhere;"><strong>' + escapeHtml(node.name) + '</strong>';
+      h += '<div style="font-size:12px;color:var(--text-secondary);">来源 ' + escapeHtml(sources || '未知') + '</div>';
+      h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px;">';
+      h += '<code style="user-select:all;cursor:text;font-size:12px;" title="节点 ID" onclick="event.stopPropagation()">' + escapeHtml(node.id) + '</code>';
+      h += '<button type="button" class="btn btn-secondary btn-sm" title="复制节点 ID" onclick="event.stopPropagation();kgCopyNodeId(this)">复制 ID</button></div></div>';
+      h += '<span style="font-size:11px;color:#8b8fa3;">' + escapeHtml(node.frequency || 1) + '次</span>';
       h += '</div>';
     });
     container.innerHTML = h;
@@ -565,7 +585,7 @@ function kgFindPath() {
   var src = document.getElementById('kg-path-source').value.trim();
   var tgt = document.getElementById('kg-path-target').value.trim();
   var container = document.getElementById('kg-path-result');
-  if (!src || !tgt) { container.innerHTML = '<span style="color:var(--red-500);">请输入起始和目标实体</span>'; return; }
+  if (!src || !tgt) { container.innerHTML = '<span style="color:var(--red-500);">请输入起始和目标实体的名称或节点 ID</span>'; return; }
   container.innerHTML = '<span style="color:#8b8fa3;">查找中...</span>';
   post('/api/kg/path', { source: src, target: tgt, mode: kgMode() }).then(function(r) {
     if (r.error) { container.innerHTML = '<div class="cmd-no-results"><p>' + escapeHtml(r.error) + '</p></div>'; return; }
@@ -583,6 +603,8 @@ function kgFindPath() {
 }
 
 function kgLoadStats() {
+  document.getElementById('kg-path-source').placeholder = '起始实体名称或节点 ID';
+  document.getElementById('kg-path-target').placeholder = '目标实体名称或节点 ID';
   var container = document.getElementById('kg-stats-view');
   container.innerHTML = '<span style="color:#8b8fa3;">加载中...</span>';
   get('/api/kg/stats').then(function(r) {

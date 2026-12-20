@@ -9,6 +9,7 @@
 """
 
 import os
+import hashlib
 import re
 import json
 import tempfile
@@ -288,3 +289,34 @@ class Config:
 
 # 全局单例
 config = Config()
+
+
+def deployment_id(values):
+    """A deployment is selected by the operator, never by a document or request."""
+    labels = [values.get(key, "") for key in ("customer", "project", "environment")]
+    if not all(isinstance(value, str) for value in labels):
+        raise ValueError("部署标识必须为文本")
+    labels = [value.strip() for value in labels]
+    if not any(labels):
+        return ""
+    if not all(labels):
+        raise ValueError("请同时设置 OA_CUSTOMER、OA_PROJECT 和 OA_ENVIRONMENT")
+    return hashlib.sha256(json.dumps(labels).encode()).hexdigest()
+
+
+def scoped_data_dir(root, deployment):
+    if not deployment:
+        return root
+    if not re.fullmatch(r"[a-f0-9]{64}", deployment):
+        raise ValueError("无效部署标识")
+    return os.path.join(root or os.path.join(PROJECT_ROOT, "data"), "deployments", deployment)
+
+
+# Bind once after dotenv loading. Changing deployments requires a process restart.
+DEPLOYMENT = deployment_id({
+    key: os.environ.get("OA_" + key.upper(), "") for key in ("customer", "project", "environment")
+})
+
+
+def data_override():
+    return scoped_data_dir(os.environ.get("OA_DATA_DIR"), DEPLOYMENT)

@@ -40,7 +40,7 @@ from utils.retrieval import (
     format_citations,
 )
 from utils.structured import parse_structured
-from utils.config import get_app_root
+from utils.config import DEPLOYMENT, data_override, get_app_root
 from utils.logger import get_logger
 from utils.prompt_safety import UNTRUSTED_DATA_GUARD, wrap_untrusted
 from utils.database import db
@@ -55,7 +55,7 @@ if "HF_ENDPOINT" not in os.environ:
 
 # ========== 路径配置 ==========
 BASE_DIR = get_app_root()
-CHROMA_DB_DIR = os.path.join(os.environ.get("OA_DATA_DIR") or os.path.join(BASE_DIR, "data"), "chroma_db")
+CHROMA_DB_DIR = os.path.join(data_override() or os.path.join(BASE_DIR, "data"), "chroma_db")
 os.makedirs(CHROMA_DB_DIR, exist_ok=True)
 
 # ========== 嵌入模型配置 ==========
@@ -219,8 +219,8 @@ class KnowledgeBaseAgent:
             from utils.config import config as app_config
 
             storage_dir = app_config.get("knowledge_base.kg.storage_dir", "data/knowledge_graph")
-            if os.environ.get("OA_DATA_DIR"):
-                storage_dir = os.path.join(os.environ["OA_DATA_DIR"], "knowledge_graph")
+            if root := data_override():
+                storage_dir = os.path.join(root, "knowledge_graph")
             elif storage_dir and not os.path.isabs(storage_dir):
                 storage_dir = os.path.join(BASE_DIR, storage_dir)
             provider = app_config.get("llm.provider", "ollama")
@@ -229,7 +229,7 @@ class KnowledgeBaseAgent:
                 from knowledge_graph.store import Store
                 from knowledge_graph.builder import Builder
                 from knowledge_graph.extractor import Extractor
-                self.kg_store = Store(storage_dir)
+                self.kg_store = Store(storage_dir, deployment=DEPLOYMENT)
                 current = self.vector_store.get(include=["metadatas"])
                 self.kg_store.reconcile(current.get("metadatas") or [])
                 model = None if app_config.get("knowledge_base.kg.extraction") == "rules" else self.llm
