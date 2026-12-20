@@ -34,7 +34,13 @@ class RetrievalKbAdapter:
     def search(self, query: str, k: int = KB_TOP_K) -> List[KbHit]:
         limit = max(1, min(int(k), self._top_k))
         with tracing_span("incident.kb_search", {"kb.top_k": limit}):
-            result = self._retriever.retrieve(query, top_k=limit)
+            # Graph suggestions are attached after scoring. Do not let their RRF boost
+            # change the independent document evidence used by the diagnostic rules.
+            from utils.retrieval import HybridRetriever
+            if isinstance(self._retriever, HybridRetriever):
+                result = self._retriever.retrieve(query, top_k=limit, use_graph=False)
+            else:
+                result = self._retriever.retrieve(query, top_k=limit)
         if getattr(result, "refused", False):
             return []
         hits: List[KbHit] = []

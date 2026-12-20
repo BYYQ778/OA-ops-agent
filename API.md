@@ -110,3 +110,11 @@
 |POST|`/api/kg/path`|viewer|
 |GET|`/api/kg/stats`|viewer|
 |GET|`/api/commands`|viewer|
+
+### 运维语义图谱
+
+沿用四个 viewer 接口和表单请求。搜索支持空关键词和实体类型，最多 30 条。
+`/api/kg/explore` 接收 node_id、depth、mode、relation、minimum、offset。语义库深度最多 3 跳，单次最多 100 个节点和 200 条边。node_id 为 * 时按 offset 每页读取 60 条关系。
+mode 可选 all、semantic、topology、fault、impact。minimum 为 0 至 1 的最低抽取分，relation 为关系英文名。边中的 evidence 返回最多 5 条引文及文件、章节、页码、分块标识。anchor 为可选的配置段标题。
+`/api/kg/path` 支持同名 mode，路径不采纳历史共现。impact 反向穿过依赖边，返回的边仍保留原文方向。统计响应含 labels 和 relations。
+诊断报告的 meta.graph_hints 仅提供文档参考，不影响评分。

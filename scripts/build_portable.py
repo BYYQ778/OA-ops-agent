@@ -50,7 +50,7 @@ def main() -> None:
     )
     bundle = dist / "OA运维Agent"
     exe = bundle / "OA运维Agent.exe"
-    private_files = any(p.name.lower() in {".env", "oa_ops.db", "oa_ops.db-wal", "oa_ops.db-shm"}
+    private_files = any(p.name.lower() in {".env", "ops-v2.sqlite3", "nodes.jsonl", "edges.jsonl", "oa_ops.db", "oa_ops.db-wal", "oa_ops.db-shm"}
                         for p in bundle.rglob("*"))
     if not exe.is_file() or not exe.stat().st_size or private_files:
         raise RuntimeError("Missing executable or unexpected private configuration")
@@ -58,7 +58,7 @@ def main() -> None:
     external = bundle / "app"
     external.mkdir()
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".env", "*.log")
-    for package in ("ui", "agents", "utils"):
+    for package in ("ui", "agents", "utils", "knowledge_graph"):
         shutil.copytree(ROOT / package, external / package, ignore=ignore)
     shutil.copy2(ROOT / "main.py", external / "main.py")
     with exe.open("rb") as stream:

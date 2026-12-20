@@ -1,0 +1,268 @@
+"""SQLite is authoritative. Publish a new graph only after a successful commit."""
+
+import hashlib
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from threading import RLock
+
+import networkx as nx
+
+from utils.kg_store import KGStore
+from .extractor import canonical, family, validate_rows
+from .schema import Chunk, RELATIONS
+from .retriever import QueryMixin
+
+
+def node_id(kind, name):
+    return hashlib.sha256(f"{kind}:{canonical(name)}".encode()).hexdigest()[:24]
+
+
+def _insert(graph, fact, ref):
+    ids = []
+    for kind, name in [(fact.subject_type, fact.subject), (fact.object_type, fact.object)]:
+        key = node_id(kind, name)
+        ids.append(key)
+        if key not in graph:
+            graph.add_node(key, type=kind, name=name, sources=[], frequency=0, aliases=[], description="文档关系")
+        node = graph.nodes[key]
+        node["frequency"] += 1
+        for field, value in (("sources", ref["source"]), ("aliases", name)):
+            if value not in node[field]:
+                node[field].append(value)
+    a, b = ids
+    r = fact.relation
+    if not graph.has_edge(a, b, r):
+        graph.add_edge(
+            a, b, key=r, relation=r, label=RELATIONS[r][0], weight=0, sources=[], evidence=[], confidence=0.0
+        )
+    edge = graph[a][b][r]
+    edge["weight"] += 1
+    edge["confidence"] = max(edge["confidence"], fact.confidence)
+    edge["evidence"].append(
+        dict(
+            ref,
+            quote=fact.evidence,
+            anchor=f"[{fact.subject}]" if fact.evidence.endswith("=") else "",
+            confidence=fact.confidence,
+        )
+    )
+    if ref["source"] not in edge["sources"]:
+        edge["sources"].append(ref["source"])
+
+
+class Store(QueryMixin):
+    def __init__(self, folder):
+        self.storage_dir = str(folder)
+        path = Path(folder)
+        path.mkdir(parents=True, exist_ok=True)
+        self.path = path / "ops-v2.sqlite3"
+        self.lock = RLock()
+        with closing(self.connect()) as db, db:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 2):
+                raise ValueError("unknown graph version")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS chunks(uid TEXT PRIMARY KEY,source TEXT NOT NULL,
+                    digest TEXT NOT NULL, ref TEXT NOT NULL, facts TEXT NOT NULL, rejected INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS legacy(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+                INSERT OR IGNORE INTO state VALUES(1,0);
+                CREATE TABLE IF NOT EXISTS pending(uid TEXT PRIMARY KEY,source TEXT,digest TEXT,ref TEXT,facts TEXT,rejected INTEGER);
+                PRAGMA user_version=2;
+            """)
+            if not db.execute("SELECT 1 FROM legacy").fetchone():
+                old = KGStore(str(path)).graph
+                # JSONL is never modified by this store.
+                db.execute(
+                    "INSERT INTO legacy VALUES(1,?)",
+                    (json.dumps([list(old.nodes(data=True)), list(old.edges(data=True))], ensure_ascii=False),),
+                )
+            self.graph = self._load(db)
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=10)
+
+    @staticmethod
+    def _load(db):
+        from .schema import Fact
+
+        graph = nx.MultiDiGraph()
+        nodes, edges = json.loads(db.execute("SELECT payload FROM legacy").fetchone()[0])
+        graph.add_nodes_from(nodes)
+        for a, b, edge in edges:
+            if a in graph and b in graph:
+                graph.add_edge(
+                    a,
+                    b,
+                    key="CO_OCCURS",
+                    relation="CO_OCCURS",
+                    label="历史共现",
+                    weight=edge["weight"],
+                    sources=edge["sources"],
+                    confidence=0.0,
+                    evidence=[],
+                )
+        counts = Counter()
+        for meta, rows, rejected in db.execute("SELECT ref,facts,rejected FROM chunks ORDER BY uid"):
+            counts["chunks"] += 1
+            counts["rejected"] += rejected
+            ref = json.loads(meta)
+            for row in json.loads(rows):
+                _insert(graph, Fact.model_validate(row), ref)
+                counts["evidence"] += 1
+        graph.graph.update(counts)
+        graph.graph["revision"] = db.execute("SELECT revision FROM state").fetchone()[0]
+        return graph
+
+    def _commit(self, update):
+        with self.lock, closing(self.connect()) as db:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                update(db)
+                db.execute("UPDATE state SET revision=revision+1")
+                snapshot = self._load(db)
+            self.graph = snapshot
+
+    @staticmethod
+    def digest(chunk):
+        return hashlib.sha256(chunk.model_dump_json().encode()).hexdigest()
+
+    def known(self):
+        with closing(self.connect()) as db:
+            return dict(db.execute("SELECT uid,digest FROM chunks UNION ALL SELECT uid,digest FROM pending"))
+
+    def stage(self, chunk: Chunk, batch):
+        checked = validate_rows([f.model_dump() for f in batch.facts], chunk.text)
+        if checked.facts != batch.facts:
+            raise ValueError("unverified fact")
+        ref = chunk.model_dump(exclude={"text"})
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO pending VALUES(?,?,?,?,?,?)",
+                (
+                    chunk.uid,
+                    chunk.source,
+                    self.digest(chunk),
+                    json.dumps(ref, ensure_ascii=False),
+                    json.dumps([f.model_dump() for f in checked.facts], ensure_ascii=False),
+                    batch.rejected,
+                ),
+            )
+
+    def publish(self, chunks):
+        def update(db):
+            for chunk in chunks:
+                uid = chunk.uid
+                db.execute("INSERT OR REPLACE INTO chunks SELECT * FROM pending WHERE uid=?", (uid,))
+                if db.execute("SELECT digest FROM chunks WHERE uid=?", (uid,)).fetchone() != (self.digest(chunk),):
+                    raise ValueError("incomplete graph build")
+                db.execute("DELETE FROM pending WHERE uid=?", (uid,))
+
+        self._commit(update)
+
+    def reconcile(self, metadata):
+        """Invalidate stale semantic evidence after an interrupted vector deletion."""
+        live = {
+            (m["source"], m.get("chunk_uid") or f"{m['source']}#{m['chunk_index']}", m["file_hash"])
+            for m in metadata
+            if m and m.get("source") and m.get("file_hash") and (m.get("chunk_uid") or "chunk_index" in m)
+        }
+        with self.lock, closing(self.connect()) as db:
+            missing = set()
+            for source, uid, ref in db.execute(
+                "SELECT source,uid,ref FROM chunks UNION ALL SELECT source,uid,ref FROM pending"
+            ):
+                if (source, uid, json.loads(ref)["file_hash"]) not in live:
+                    missing.add(source)
+            for name in missing:
+                self.remove_document(name)
+        return len(missing)
+
+    def _prune(self, source=None):
+        def update(db):
+            for table in ("chunks", "pending"):
+                if source is None:
+                    db.execute(f"DELETE FROM {table}")
+                else:
+                    db.execute(f"DELETE FROM {table} WHERE source=?", (source,))
+            nodes, edges = json.loads(db.execute("SELECT payload FROM legacy").fetchone()[0])
+
+            def keep(attrs):
+                if source is None:
+                    return False
+                if source not in attrs["sources"]:
+                    return True
+                attrs["sources"].remove(source)
+                return bool(attrs["sources"])
+
+            nodes = [(k, d) for k, d in nodes if keep(d)]
+            keys = {k for k, _ in nodes}
+            edges = [(a, b, d) for a, b, d in edges if a in keys and b in keys and keep(d)]
+            db.execute("UPDATE legacy SET payload=?", (json.dumps([nodes, edges], ensure_ascii=False),))
+
+        self._commit(update)
+
+    def remove_document(self, source):
+        self._prune(source)
+
+    def clear(self):
+        self._prune()
+
+    def get_stats(self):
+        graph = self.graph
+        return dict(
+            graph.graph,
+            total_nodes=len(graph),
+            total_edges=graph.number_of_edges(),
+            nodes_by_type=dict(Counter(d["type"] for _, d in graph.nodes(data=True))),
+            relations=dict(Counter(d["relation"] for _, _, d in graph.edges(data=True))),
+            storage_dir=self.storage_dir,
+        )
+
+    def search_nodes(self, query, entity_type=None, limit=20):
+        q = canonical(query)
+        results = []
+        for nid, d in self.graph.nodes(data=True):
+            if entity_type and entity_type != d["type"]:
+                continue
+            name = canonical(d["name"])
+            rank = (
+                0
+                if q == name
+                else 1
+                if family(name) == q
+                else 2
+                if q in name or (len(name) >= 2 and name in q)
+                else 3
+                if q in canonical(d["description"])
+                else 4
+            )
+            if rank < 4:
+                results.append(((rank, "aliases" not in d, -d["frequency"], nid), dict(d, id=nid)))
+        return [node for _, node in sorted(results)[:limit]]
+
+    def save(self):
+        # Compatibility with the v1 builder. All operations already commit.
+        pass
+
+    def checkpoint(self, target):
+        """Create a standalone rollback file without overwriting an earlier release."""
+        dest = Path(target)
+        dest.touch(exist_ok=False)
+        with self.lock, closing(self.connect()) as db, closing(sqlite3.connect(dest)) as backup:
+            db.backup(backup)
+            if backup.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise ValueError("graph backup failed integrity check")
+
+    def restore(self, snapshot):
+        with self.lock, closing(sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True)) as src:
+            if src.execute("PRAGMA user_version").fetchone() != (2,) or src.execute(
+                "PRAGMA integrity_check"
+            ).fetchone() != ("ok",):
+                raise ValueError("invalid graph checkpoint")
+            graph = self._load(src)
+            with closing(self.connect()) as db:
+                src.backup(db)
+            self.graph = graph

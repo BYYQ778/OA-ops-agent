@@ -191,7 +191,11 @@ var _kgViewMode = 'graph';      // 'graph' or 'cards'
 var _kgHistory = [];            // 历史记录栈 [{subgraph, centerId}]
 
 // Obsidian Graph View 风格：柔和、低饱和、静谧
+var _kgConnectedCount = {};
 var KG_NODE_COLORS = {
+  SYSTEM:{dot:'#1d4ed8'}, SERVICE:{dot:'#187d89'}, DATABASE:{dot:'#6347c0'}, HOST:{dot:'#536b87'},
+  COMPONENT:{dot:'#197cba'}, CONFIG:{dot:'#a35e19'}, FILE:{dot:'#7e6b53'}, ERROR:{dot:'#da3b52'},
+  SYMPTOM:{dot:'#c66b1d'}, CAUSE:{dot:'#b52e52'}, CHECK:{dot:'#168369'}, SOLUTION:{dot:'#558330'},
   TECHNOLOGY:   { dot: '#5b9bd5', glow: '#5b9bd566' },
   ORGANIZATION: { dot: '#e0a040', glow: '#e0a04066' },
   PERSON:       { dot: '#9b7ec4', glow: '#9b7ec466' },
@@ -212,6 +216,20 @@ function renderGraph(subgraph, pushHistory) {
     if (_kgHistory.length > 20) _kgHistory.shift();
     document.getElementById('kg-back-btn').disabled = false;
   }
+  if (_kgNetwork) { _kgNetwork.destroy(); _kgNetwork = null; }
+  const filters = subgraph.filters;
+  if (filters) {
+    kgOffset=filters.offset; kgCenter=filters.node_id;
+    ['mode','relation','minimum'].forEach(key => document.getElementById('kg-'+key).value=filters[key]);
+  }
+  document.getElementById('kg-prev').disabled=!filters || !kgOffset;
+  document.getElementById('kg-next').disabled=!filters || !(kgOffset+60 < subgraph.total);
+  document.getElementById('kg-main-area').style.display='flex';
+  document.getElementById('kg-toggle').textContent='卡片';
+  document.getElementById('kg-node-detail').style.display='none';
+  document.getElementById('kg-search-results').textContent = !subgraph.nodes.length ? '当前筛选条件下没有匹配的关系。' :
+    (subgraph.total ? '第 '+(kgOffset+1)+'–'+(kgOffset+subgraph.edges.length)+' 条，共 '+subgraph.total+' 条' :
+      subgraph.bounded ? '已限制子图大小，可双击具体节点继续探索。' : '');
   _kgCurrentSubgraph = subgraph;
   _kgViewMode = 'graph';
 
@@ -255,11 +273,12 @@ function renderGraph(subgraph, pushHistory) {
   var nodes = graphNodes.map(function(n) {
     var c = KG_NODE_COLORS[n.type] || KG_DEFAULT_COLOR;
     var edgeCount = connectedNodes[n.id] || 0;
-    var nodeSize = edgeCount >= 5 ? 8 : (edgeCount >= 2 ? 6 : 4.5);
+    var nodeSize = n.aliases ? 13 : edgeCount >= 5 ? 8 : (edgeCount >= 2 ? 6 : 4.5);
     var shortName = n.name.length > 8 ? n.name.substring(0, 7) + '~' : n.name;
     return {
       id: n.id,
-      label: shortName,             // 短标签，缩放拉近时可见
+      shape: ({DATABASE:"database",FILE:"box",CAUSE:"diamond",CHECK:"triangle",HOST:"square",SYSTEM:"hexagon"})[n.type] || "dot",
+      label: n.aliases ? n.name.slice(0,24) : shortName,             // 短标签，缩放拉近时可见
       title: '<b>' + escapeHtml(n.name) + '</b><br><small>' + escapeHtml(n.type) + '</small>' +
              (n.description ? '<br><small style="opacity:0.7;">' + escapeHtml(n.description).substring(0, 80) + '</small>' : ''),
       color: {
@@ -276,20 +295,24 @@ function renderGraph(subgraph, pushHistory) {
   });
 
   // 判断是否深色主题，标签颜色跟随
-  var labelColor = document.documentElement.getAttribute('data-theme') === 'dark' ? '#666666' : '#aaaaaa';
+  var labelColor = document.documentElement.getAttribute('data-theme') === 'dark' ? '#d3dfef' : '#3a4a61';
   nodes.forEach(function(nd) { nd.font.color = labelColor; });
 
-  var edges = subgraph.edges.map(function(e) {
+  var edges = subgraph.edges.map(function(e, index) {
     if (!_kgNodeMap[e.source_id] || !_kgNodeMap[e.target_id]) return null;
     var w = e.weight || 1;
     return {
       from: e.source_id,
       to: e.target_id,
-      value: w,
-      width: w >= 3 ? 0.6 : 0.3,   // 极细边
-      title: escapeHtml(e.relation) + ' · 权重 ' + w,
-      color: { color: '#888888', highlight: '#aaaaaa', opacity: 0.18, hover: { opacity: 0.5 } },
-      arrows: { to: { enabled: false } },  // 无箭头
+      length: e.evidence?.length ? 245 : 120,
+      id: index,
+      label: e.evidence?.length ? e.label : '',
+      font: {size:12, color:'#405770', strokeWidth:2, strokeColor:'#f6f9fc', align:'horizontal'},
+      width: e.evidence?.length ? 2 : 0.6,
+      title: escapeHtml(e.label || e.relation) + ' · ' + w,
+      color: {color:subgraph.path ? '#e38a20' : (e.evidence?.length ? '#47899d' : '#b3bdc7'), highlight:'#ed842a'},
+      dashes: !e.evidence?.length,
+      arrows: { to: {enabled: !!e.evidence?.length, scaleFactor:0.65} },
       smooth: { type: 'continuous', roundness: 0.5 }
     };
   }).filter(Boolean);
@@ -363,6 +386,14 @@ function renderGraph(subgraph, pushHistory) {
     layout: { improvedLayout: true, randomSeed: 42 }
   };
 
+  if (nodes.length <= 10 && subgraph.edges.some(e => e.evidence?.length)) {
+    const narrow = container.clientWidth < 520;
+    options.physics = false;
+    options.layout = {hierarchical:{enabled:true, direction:narrow?'UD':'LR', sortMethod:'directed',
+      levelSeparation:narrow?155:270, nodeSpacing:narrow?145:125, treeSpacing:145}};
+    nodes.forEach(n => {n.font.size=16;});
+    edges.forEach(e => {e.font.size=13; e.width=1.6; e.smooth=false;});
+  }
   _kgNetwork = new vis.Network(container, { nodes: new vis.DataSet(nodes), edges: new vis.DataSet(edges) }, options);
 
   // 选中节点时在底部浮动条显示名称
@@ -385,6 +416,7 @@ function renderGraph(subgraph, pushHistory) {
 
   // 单击空白 → 取消选中
   _kgNetwork.on('click', function(params) {
+    if (!params.nodes.length && params.edges.length) { kgEdgeDetail(subgraph.edges[params.edges[0]]); return; }
     if (params.nodes.length === 0) {
       _kgNetwork.unselectAll();
       document.getElementById('kg-node-detail').innerHTML =
@@ -454,21 +486,12 @@ function kgGoBack() {
 }
 
 function kgToggleView() {
-  if (_kgViewMode === 'graph' && _kgCurrentSubgraph) {
-    // 切换到卡片视图
-    _kgViewMode = 'cards';
-    document.getElementById('kg-graph-card').style.display = 'none';
-    renderSubgraphCards(_kgCurrentSubgraph);
-    document.querySelector('#kg-graph-card .btn-secondary:first-child').textContent = '🕸️ 图谱视图';
-  } else {
-    // 切换回图谱视图
-    _kgViewMode = 'graph';
-    if (_kgCurrentSubgraph) {
-      document.getElementById('kg-graph-card').style.display = 'block';
-      renderGraph(_kgCurrentSubgraph);
-      document.querySelector('#kg-graph-card .btn-secondary:first-child').textContent = '📋 卡片视图';
-    }
-  }
+  const cards = _kgViewMode === 'graph';
+  _kgViewMode = cards ? 'cards' : 'graph';
+  document.getElementById('kg-main-area').style.display = cards ? 'none' : 'flex';
+  document.getElementById('kg-toggle').textContent = cards ? '图谱' : '卡片';
+  if (cards) renderSubgraphCards(_kgCurrentSubgraph);
+  else { document.getElementById('kg-search-results').textContent=''; _kgNetwork.fit(); }
 }
 
 function renderSubgraphCards(sg) {
@@ -486,56 +509,56 @@ function renderSubgraphCards(sg) {
   container.innerHTML = h;
 }
 
-function kgExplore(nodeId) {
-  var container = document.getElementById('kg-search-results');
-  container.innerHTML = '<span style="color:#8b8fa3;">探索中...</span>';
-  post('/api/kg/explore', { node_id: nodeId, depth: 2 }).then(function(r) {
-    if (r.error || !r.subgraph) { container.innerHTML = '<p style="color:var(--danger);">探索失败</p>'; return; }
-    renderGraph(r.subgraph);
-  });
+var kgOffset = 0, kgCenter = '*', kgRequest = 0;
+function kgMode() { return document.getElementById('kg-mode').value; }
+function kgChangeMode() {
+  document.getElementById('kg-relation').value = '';
+  document.getElementById('kg-note').textContent = kgMode() === 'impact'
+    ? '双击起点查看可能受影响的对象。依赖关系逆向追踪，箭头保留原文方向。'
+    : '图谱来自文档。点击连线查看原文，虚线仅表示历史共现。';
+  kgRefresh();
 }
-
-function kgLoadFullGraph() {
-  var container = document.getElementById('kg-search-results');
-  container.innerHTML = '';
-  // 空搜索获取全部实体
-  post('/api/kg/search', { query: '' }).then(function(r) {
-    if (r.error) { container.innerHTML = '<p style="color:var(--danger);">' + escapeHtml(r.error) + '</p>'; return; }
-    if (!r.results || r.results.length === 0) {
-      container.innerHTML = '<p style="color:#8b8fa3;">图谱为空，请先导入文档</p>';
-      return;
-    }
-    // 获取所有实体的ID，然后通过它们构建全图
-    // 对前20个节点做BFS聚合
-    var allNodeIds = r.results.map(function(n) { return n.id; });
-    var topIds = allNodeIds.slice(0, 10);
-    // 依次探索，合并子图
-    var merged = { nodes: [], edges: [] };
-    var seenNodes = {};
-    var seenEdges = {};
-    var completed = 0;
-    topIds.forEach(function(nid) {
-      post('/api/kg/explore', { node_id: nid, depth: 1 }).then(function(resp) {
-        if (resp.subgraph) {
-          resp.subgraph.nodes.forEach(function(n) {
-            if (!seenNodes[n.id]) { seenNodes[n.id] = true; merged.nodes.push(n); }
-          });
-          resp.subgraph.edges.forEach(function(e) {
-            var key = e.source_id + '|' + e.target_id;
-            if (!seenEdges[key]) { seenEdges[key] = true; merged.edges.push(e); }
-          });
-        }
-        completed++;
-        if (completed >= topIds.length) {
-          if (merged.nodes.length === 0) {
-            document.getElementById('kg-search-results').innerHTML = '<p style="color:#8b8fa3;">无法加载图谱</p>';
-            return;
-          }
-          renderGraph(merged);
-        }
-      });
-    });
-  });
+function kgRefresh() { kgExplore(kgCenter); }
+function kgLoadFullGraph() { kgExplore('*'); }
+function kgPage(delta) { kgExplore('*', Math.max(0, kgOffset + delta)); }
+function kgExplore(nodeId, offset) {
+  const current = ++kgRequest;
+  const container = document.getElementById('kg-search-results');
+  container.textContent = '正在查询关系…';
+  const filters = {node_id:nodeId, offset:offset||0, depth:3, mode:kgMode(),
+    relation:document.getElementById('kg-relation').value,
+    minimum:document.getElementById('kg-minimum').value};
+  post('/api/kg/explore', filters).then(function(r) {
+    if (current !== kgRequest) return;
+    const sg = r.subgraph;
+    if (!sg) throw Error('图谱不可用');
+    sg.filters = filters;
+    container.textContent = '';
+    renderGraph(sg);
+  }).catch(function() { if (current === kgRequest) container.textContent = '加载失败，请检查图谱状态。'; });
+}
+function kgEdgeDetail(e) {
+  const panel = document.getElementById('kg-node-detail');
+  panel.style.display = 'block';
+  if (_kgNetwork) requestAnimationFrame(() => _kgNetwork.fit());
+  const refs = e.evidence || [];
+  panel.innerHTML = '<strong>' + escapeHtml(_kgNodeMap[e.source_id].name) + ' · ' + escapeHtml(e.label || e.relation)
+    + ' · ' + escapeHtml(_kgNodeMap[e.target_id].name) + '</strong>' +
+    (refs.length ? '<p>文档依据 · 最多展示 5 处</p>' : '<p>历史共现，仅供浏览。不能据此推断依赖或因果。</p>') +
+    refs.map(function(ref) {
+      const title = [ref.source, ref.section, ref.page ? '第'+ref.page+'页' : '', ref.uid].filter(Boolean).join(' · ');
+      return '<blockquote>' + escapeHtml([ref.anchor, ref.quote].filter(Boolean).join(' … ')) +
+        '</blockquote><small>' + escapeHtml(title) + ' · 抽取分 ' + Number(ref.confidence).toFixed(2) + '</small>';
+    }).join('');
+}
+function kgFromIncident(id) {
+  rcaCloseModal();
+  document.querySelector('.nav-item[data-page="kb"]').click();
+  document.getElementById('kg-tab').click();
+  document.getElementById('kg-mode').value='fault';
+  document.getElementById('kg-minimum').value='0.75';
+  kgCenter=id;
+  kgChangeMode();
 }
 
 function kgFindPath() {
@@ -544,9 +567,10 @@ function kgFindPath() {
   var container = document.getElementById('kg-path-result');
   if (!src || !tgt) { container.innerHTML = '<span style="color:var(--red-500);">请输入起始和目标实体</span>'; return; }
   container.innerHTML = '<span style="color:#8b8fa3;">查找中...</span>';
-  post('/api/kg/path', { source: src, target: tgt }).then(function(r) {
+  post('/api/kg/path', { source: src, target: tgt, mode: kgMode() }).then(function(r) {
     if (r.error) { container.innerHTML = '<div class="cmd-no-results"><p>' + escapeHtml(r.error) + '</p></div>'; return; }
     if (!r.path || r.path.length === 0) { container.innerHTML = '<p>未找到路径</p>'; return; }
+    if (r.nodes?.length) renderGraph(r);
     var h = '<div style="font-size:13px;font-weight:600;margin-bottom:6px;">路径长度: ' + r.length + ' 步</div>';
     h += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">';
     r.path.forEach(function(name, i) {
@@ -563,7 +587,10 @@ function kgLoadStats() {
   container.innerHTML = '<span style="color:#8b8fa3;">加载中...</span>';
   get('/api/kg/stats').then(function(r) {
     if (!r.available) { container.innerHTML = '<p style="color:#8b8fa3;">' + escapeHtml(r.message || '知识图谱不可用') + '</p>'; return; }
+    const select = document.getElementById('kg-relation');
+    if (r.labels && select.options.length===1) Object.entries(r.labels).forEach(([id,label])=>select.add(new Option(label,id)));
     var h = '<div class="kg-stats-grid">';
+    if (r.relations) h += '<div><strong>'+(r.total_edges-(r.relations.CO_OCCURS||0))+'</strong><br><small>语义关系</small></div>';
     h += '<div><strong>' + r.total_nodes + '</strong><br><small>实体总数</small></div>';
     h += '<div><strong>' + r.total_edges + '</strong><br><small>关联边数</small></div>';
     if (r.nodes_by_type) {
@@ -762,6 +789,14 @@ if (alts.length) {
 h += '<h4 style="margin:12px 0 6px;font-size:14px;">🎯 备选原因</h4><ul style="margin:0;padding-left:20px;font-size:13px;color:var(--text-secondary);">';
 alts.slice(0, 4).forEach(function (c) { h += '<li>' + escapeHtml(c.title || c.cause_id) + '（' + Math.round((c.score || 0) * 100) + '%）</li>'; });
 h += '</ul>';
+}
+if (report.meta?.graph_hints?.length) {
+  h += '<h4>文档排查线索 · 不计入现场证据</h4>';
+  report.meta.graph_hints.forEach(function(item) {
+    if (!/^[a-f0-9]{24}$/.test(item.node_id)) return;
+    h += '<button class="btn btn-secondary btn-sm" onclick="kgFromIncident(\''+item.node_id+'\')">' +
+      escapeHtml(item.subject+' · '+item.label+' · '+item.object)+'</button> <small>'+escapeHtml(item.source)+'</small>';
+  });
 }
 var sug = report.suggestions || [];
 h += '<h4 style="margin:12px 0 6px;font-size:14px;">🛠 处置建议（仅供参考，需人工执行）</h4><ol style="margin:0;padding-left:20px;font-size:13px;line-height:1.8;">';

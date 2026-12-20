@@ -210,6 +210,7 @@ class HybridRetriever:
         reranker: Optional[RerankerFn] = None,
         config: Optional[RetrievalConfig] = None,
     ):
+        self.graph_search: Optional[Callable] = None
         self.dense_search = dense_search
         self.corpus_fn = corpus_fn
         self.reranker = reranker
@@ -242,7 +243,7 @@ class HybridRetriever:
         debug["bm25_corpus_size"] = len(docs)
         return self._bm25
 
-    def retrieve(self, query: str, top_k: Optional[int] = None) -> RetrievalResult:
+    def retrieve(self, query: str, top_k: Optional[int] = None, *, use_graph: bool = True) -> RetrievalResult:
         cfg = self.config
         debug: Dict[str, Any] = {}
 
@@ -284,8 +285,27 @@ class HybridRetriever:
             rankings.append([h.id for h in dense_hits])
         if bm25_hits:
             rankings.append([h.id for h in bm25_hits])
+        graph_hits = []
+        if use_graph and self.graph_search is not None and self._corpus_map and "corpus_error" not in debug:
+            try:
+                ids = self.graph_search(q, [h.id for h in dense_hits[:1]])
+                for uid in dict.fromkeys(ids):
+                    if uid in self._corpus_map:
+                        text, meta = self._corpus_map[uid]
+                        graph_hits.append(RetrievalHit(id=uid, text=text, metadata=meta))
+                if graph_hits:
+                    rankings.append([h.id for h in graph_hits])
+            except Exception as exc:
+                debug["graph_error"] = type(exc).__name__
+                graph_hits = []
+        debug["graph_count"] = len(graph_hits)
         fused = reciprocal_rank_fusion(rankings, cfg.rrf_k) if rankings else {}
 
+        # For explicit dependency/impact queries keep bridge documents competitive
+        # with hits occurring in both lexical and dense rankings.
+        if graph_hits and any(word in q for word in ("依赖", "间接", "影响范围", "部署在", "部署于", "下游", "上游")):
+            for i, hit in enumerate(graph_hits[:3], 1):
+                fused[hit.id] += 1 / (cfg.rrf_k + i)
         merged: Dict[str, RetrievalHit] = {}
         for hit in dense_hits:
             merged[hit.id] = hit
@@ -298,6 +318,8 @@ class HybridRetriever:
                     merged[hit.id].metadata = hit.metadata
             else:
                 merged[hit.id] = hit
+        for hit in graph_hits:
+            merged.setdefault(hit.id, hit)
         ordered = sorted(merged.values(), key=lambda h: (-fused.get(h.id, 0.0), h.id))
         for hit in ordered:
             hit.fused_score = fused.get(hit.id, 0.0)

@@ -609,3 +609,20 @@ def test_repeated_batch_items_share_one_query(client, fake_kb) -> None:
     response = client.post("/api/kb/batch-ask", data={"questions": "same\nsame"})
     assert response.json()["total"] == 2
     assert fake_kb.calls.count(("query", "same")) == 1
+
+def test_semantic_graph_bounds_and_evidence(client,monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from knowledge_graph.store import Store
+    from knowledge_graph.builder import Builder
+    from knowledge_graph.extractor import Extractor
+    store=Store(tmp_path)
+    docs=[SimpleNamespace(page_content=f"工单{i}系统依赖Redis。",metadata={"source":"test","chunk_index":i,"file_hash":"a"}) for i in range(130)]
+    Builder(store,Extractor()).build(docs)
+    monkeypatch.setattr(server,"get_kb_agent",lambda:FakeKnowledgeBase(kg_store=store))
+    resp=client.post("/api/kg/explore",data={"node_id":"*","mode":"topology","offset":60}).json()["subgraph"]
+    assert len(resp["edges"])==60 and resp["total"]==130
+    assert resp["edges"][0]["evidence"][0]["quote"]
+    assert "storage_dir" not in client.get("/api/kg/stats").json()
+    for kwargs in ({"mode":"bogus"},{"relation":"unknown"},{"minimum":2},{"offset":-1}):
+        assert client.post("/api/kg/explore",data={"node_id":"*",**kwargs}).status_code in (400,422)
+    assert client.post("/api/kg/path",data={"source":"Redis","target":"工单1系统","mode":"impact"}).json()["length"]==1

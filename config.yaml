@@ -156,8 +156,9 @@ knowledge_base:
   kg:
     enabled: true
     storage_dir: data/knowledge_graph
-    entity_types: [TECHNOLOGY, ORGANIZATION, PERSON, LOCATION, CONCEPT]
-    co_occurrence_window: 3    # 共现窗口（同一 chunk 内的实体建边）
+    semantic: true              # false 回退旧 JSONL 图谱
+    extraction: hybrid          # hybrid 规则和模型 / rules 只用本地规则
+    graph_search: true          # 仅在原文证据门通过后参与问答
 
   # Agentic RAG — LangGraph ReAct 多步推理
   agentic_rag:

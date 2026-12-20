@@ -105,6 +105,7 @@ def create_incidents_router(kb_agent_factory: Optional[Callable[[], Any]] = None
                 host=payload.host,
                 retriever=retriever,
                 llm_narrator=narrator,
+                graph_store=getattr(kb_agent, "kg_store", None),
             )
         if payload.include_llm and narrator is None:
             report.meta["llm_note"] = "LLM 叙述不可用（未配置或知识库引擎未就绪），已返回确定性报告"

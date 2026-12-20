@@ -225,12 +225,20 @@ class KnowledgeBaseAgent:
                 storage_dir = os.path.join(BASE_DIR, storage_dir)
             provider = app_config.get("llm.provider", "ollama")
 
-            self.kg_store = KGStore(storage_dir)
-            self.kg_builder = KnowledgeGraphBuilder(
-                llm=self.llm,
-                kg_store=self.kg_store,
-                provider=provider,
-            )
+            if app_config.get("knowledge_base.kg.semantic", True):
+                from knowledge_graph.store import Store
+                from knowledge_graph.builder import Builder
+                from knowledge_graph.extractor import Extractor
+                self.kg_store = Store(storage_dir)
+                current = self.vector_store.get(include=["metadatas"])
+                self.kg_store.reconcile(current.get("metadatas") or [])
+                model = None if app_config.get("knowledge_base.kg.extraction") == "rules" else self.llm
+                self.kg_builder = Builder(self.kg_store, Extractor(model, provider))
+                if app_config.get("knowledge_base.kg.graph_search", True):
+                    self.retriever.graph_search = self.kg_store.rank_chunks
+            else:
+                self.kg_store = KGStore(storage_dir)
+                self.kg_builder = KnowledgeGraphBuilder(llm=self.llm, kg_store=self.kg_store, provider=provider)
             logger.info("知识图谱已初始化" + (f" ({self.kg_store.get_stats()['total_nodes']} 节点)" if self.kg_store.graph.number_of_nodes() > 0 else ""))
         except Exception as e:
             logger.warning(f"知识图谱初始化失败（KG 功能不可用）: {e}")
@@ -308,8 +316,16 @@ class KnowledgeBaseAgent:
             return
 
         # 检查 KG 是否就绪
-        has_kg = self.kg_store is not None and self.kg_store.graph.number_of_nodes() > 0
-        if not has_kg:
+        def graph_ready():
+            store = self.kg_store
+            if store is None:
+                return False
+            from knowledge_graph.store import Store
+            if isinstance(store, Store):
+                return bool(store.graph.graph.get("evidence") and self.retriever.graph_search)
+            return store.graph.number_of_nodes() > 0
+
+        if not graph_ready():
             logger.info("知识图谱为空或未启用，Agentic RAG 仅使用向量检索")
 
         kb = self
@@ -329,6 +345,7 @@ class KnowledgeBaseAgent:
 
         # ---- Router Node ----
         def router_node(state: dict) -> dict:
+            has_kg = graph_ready()
             step = state.get("reasoning_steps", 0) + 1
             max_steps = min(8, max(1, int(self._get_agentic_config("max_reasoning_steps", 5))))
             if state.get("kb_context") and not has_kg:
@@ -396,7 +413,7 @@ class KnowledgeBaseAgent:
 
         # ---- search_kg Node ----
         def search_kg_node(state: dict) -> dict:
-            if not has_kg:
+            if not graph_ready():
                 return {}
             query = state.get("_tool_input", state["question"])
             ctx = kb.kg_store.to_context_string(query)
@@ -405,9 +422,13 @@ class KnowledgeBaseAgent:
 
         # ---- explore_graph Node ----
         def explore_graph_node(state: dict) -> dict:
-            if not has_kg:
+            if not graph_ready():
                 return {}
             query = state.get("_tool_input", state["question"])
+            from knowledge_graph.store import Store
+            if isinstance(kb.kg_store, Store):
+                info = kb.kg_store.to_context_string(query, depth=3)
+                return {"kg_context": (state.get("kg_context", "") + "\n" + info).strip(), "_tool_input": ""}
             # 查找第一个匹配的实体，提取其子图
             nodes = kb.kg_store.search_nodes(query, limit=3)
             if not nodes:
@@ -435,7 +456,7 @@ class KnowledgeBaseAgent:
 ## 知识库检索结果
 {wrap_untrusted(kb_ctx, '知识库检索结果')}
 
-## 知识图谱信息
+## 知识图谱信息（仅为文档线索，需核对引文，不可断言现场状态或根因）
 {wrap_untrusted(kg_ctx, '知识图谱信息')}
 
 ## 对话历史
@@ -513,7 +534,7 @@ class KnowledgeBaseAgent:
         builder.add_edge("answer", END)
 
         self.agentic_graph = builder.compile()
-        logger.info(f"Agentic RAG (LangGraph ReAct) 已就绪" + (" (含 KG)" if has_kg else " (仅向量检索)"))
+        logger.info(f"Agentic RAG (LangGraph ReAct) 已就绪" + (" (含 KG)" if graph_ready() else " (仅向量检索)"))
 
     def _answer_chunks(self, messages):
         with measured("model", "answer"):
@@ -778,6 +799,15 @@ class KnowledgeBaseAgent:
         file_hash = self._file_hash(file_path)
         existing = self.vector_store.get(where={"file_hash": file_hash})
         if existing and existing["ids"]:
+            if hasattr(self.kg_builder, "build") and existing.get("documents"):
+                try:
+                    docs = [Document(page_content=text, metadata=meta) for text, meta in
+                            zip(existing["documents"], existing["metadatas"], strict=True)]
+                    count = self.kg_builder.build(docs)
+                    if count:
+                        return f"[提示] 已续建 {count} 个图谱分块，向量库未重复写入。"
+                except Exception as exc:
+                    return f"[错误] 图谱续建失败 ({type(exc).__name__})。"
             return f"[提示] 文档 '{file_name}' 已导入过，无需重复导入。如需更新请先删除旧版。"
 
         logger.info(f"开始导入文档: {file_name}")
@@ -827,19 +857,25 @@ class KnowledgeBaseAgent:
 
             # 第5步：构建知识图谱（非阻塞，失败不影响向量库）
             kg_entity_count = 0
+            kg_note = ""
             if self.kg_builder is not None:
                 try:
-                    kg_entity_count = self.kg_builder.add_document(raw_text, file_name)
-                    self.kg_store.save()
-                    logger.info(f"  知识图谱构建完成: {kg_entity_count} 个实体")
+                    if hasattr(self.kg_builder, "build"):
+                        count = self.kg_builder.build(documents)
+                        kg_note = f"  语义图谱已处理 {count} 个分块\n"
+                    else:
+                        kg_entity_count = self.kg_builder.add_document(raw_text, file_name)
+                        self.kg_store.save()
                 except Exception as e:
-                    logger.warning(f"  知识图谱构建失败（向量库已正常导入）: {e}")
+                    kg_note = "  图谱构建未完成，已保留向量索引，可重新导入相同文件续建。\n"
+                    logger.warning("知识图谱构建失败 %s", type(e).__name__)
 
             summary = (
                 f"文档导入成功！\n"
                 f"  文件名: {file_name}\n"
                 f"  文档长度: {len(raw_text)} 字符\n"
                 f"  分块数量: {len(chunks)} 块 ({strategy} 策略, 向量库)\n"
+                + kg_note
                 + (f"  实体提取: {kg_entity_count} 个实体 (知识图谱)\n" if kg_entity_count else "")
                 + f"  分块大小: {CHUNK_SIZE} 字/块 (重叠 {CHUNK_OVERLAP} 字)\n"
                 f"  存储位置: {CHROMA_DB_DIR}"
@@ -1129,7 +1165,10 @@ class KnowledgeBaseAgent:
                     self.kg_builder.remove_document(doc_name)
                     self.kg_store.save()
                 except Exception as e:
-                    logger.warning(f"KG 清理失败（不影响向量库删除）: {e}")
+                    self.kg_store = self.kg_builder = None
+                    self.retriever.graph_search = None
+                    logger.warning("KG 清理失败 %s", type(e).__name__)
+                    return "向量文档已删除，图谱清理失败，已暂停图谱查询。请重启重新核对。"
 
             return f"文档 '{doc_name}' 已从知识库删除（共移除 {len(ids_to_delete)} 个分块）。"
 
@@ -1246,7 +1285,10 @@ class KnowledgeBaseAgent:
                     try:
                         self.kg_store.clear()
                     except Exception as e:
-                        logger.warning(f"KG 清空失败: {e}")
+                        self.kg_store = self.kg_builder = None
+                        self.retriever.graph_search = None
+                        logger.warning("KG 清空失败 %s", type(e).__name__)
+                        return "向量库已清空，图谱清理失败，已暂停图谱查询。请重启重新核对。"
 
                 return f"知识库已清空，共删除 {count} 个文档分块。"
             return "知识库原本就是空的。"

@@ -28,6 +28,52 @@ server.run(sockets=[sock])
 """
 
 
+GRAPH_FIXTURE = """
+from types import SimpleNamespace
+import os
+import ui.server as backend
+from knowledge_graph.store import Store
+from knowledge_graph.builder import Builder
+from knowledge_graph.extractor import Extractor
+store=Store(os.path.join(os.environ['OA_DATA_DIR'],'knowledge_graph'))
+texts=['OA依赖MySQL。','MySQL依赖Redis。','磁盘空间不足可能导致写入失败。','磁盘空间不足的排查方式是检查磁盘空间。']
+texts.extend(f'测试服务{i}系统依赖Oracle。' for i in range(70))
+Builder(store,Extractor()).build([SimpleNamespace(page_content=t,metadata=dict(file_hash=str(i),source=f'test{i}.md',chunk_index=1)) for i,t in enumerate(texts)])
+backend.get_kb_agent=lambda:SimpleNamespace(kg_store=store)
+"""
+
+
+def check_graph(page, out):
+    page.locator('[data-page="kb"]').click()
+    page.locator("#kg-tab").click()
+    page.wait_for_selector("#kg-relation option[value=MAY_CAUSE]",state="attached")
+    page.locator(".kg-tools button").first.click()
+    page.wait_for_function("window._kgCurrentSubgraph?.edges.length===60 && !!window._kgNetwork")
+    page.locator("#kg-next").click()
+    page.wait_for_function("window._kgCurrentSubgraph?.offset===60")
+    page.select_option("#kg-mode", "fault")
+    page.wait_for_function("window._kgCurrentSubgraph?.edges.length===2")
+    page.wait_for_timeout(400)
+    page.evaluate("_kgNetwork.emit('click',{nodes:[],edges:[0]})")
+    page.locator("#kg-node-detail blockquote").wait_for()
+    page.locator("#kg-graph-card").screenshot(path=out/"fault.png")
+    page.select_option("#kg-relation","MAY_CAUSE")
+    page.wait_for_function("window._kgCurrentSubgraph?.edges.length===1")
+    node = page.evaluate("_kgCurrentSubgraph.edges[0].source_id")
+    page.select_option("#kg-mode","impact")
+    page.fill("#kg-path-source","Redis")
+    page.fill("#kg-path-target","OA")
+    page.evaluate("kgFindPath()")
+    page.wait_for_function("window._kgCurrentSubgraph?.path?.length===3")
+    page.evaluate("id => { rcaOpenModal(); rcaRender({meta:{graph_hints:[{node_id:id,subject:'磁盘空间不足',object:'写入失败',label:'可能导致',source:'test.md'}]}}) }",node)
+    page.locator('#rca-modal-body button').first.click()
+    page.wait_for_function("kgMode()==='fault' && _kgCurrentSubgraph?.edges.length===2")
+    page.set_viewport_size({"width":390,"height":860})
+    page.wait_for_timeout(300)
+    page.screenshot(path=out/"graph-mobile.png")
+    assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 1
+
+
 def check(url, out):
     errors = []
     writes = []
@@ -42,6 +88,11 @@ def check(url, out):
         page.wait_for_timeout(650)
         assert not writes, writes
         assert not page.evaluate("typeof vis !== 'undefined' || typeof OPS_COMMANDS !== 'undefined'")
+        if "--graph" in sys.argv:
+            check_graph(page, out)
+            print("graph errors",errors)
+            assert not errors
+            return
         page.screenshot(path=out / "dashboard.png")
         page.locator("#theme-toggle").click()
         page.wait_for_timeout(350)
@@ -84,7 +135,8 @@ if __name__ == "__main__":
         env = dict(os.environ, PYTHONPATH="", OA_ENABLE_BACKGROUND_STARTUP="0", OA_DATA_DIR=temp,
                    HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OA_LLM_API_KEY="", OA_AUTH_BYPASS_LOOPBACK="1")
         with (target / "server.log").open("w", encoding="utf-8") as log:
-            proc = subprocess.Popen([sys.argv[1], "-c", SERVER], cwd=ROOT, env=env,
+            code = (GRAPH_FIXTURE if "--graph" in sys.argv else "") + SERVER
+            proc = subprocess.Popen([sys.argv[1], "-c", code], cwd=ROOT, env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
             try:
                 line = next((line for line in proc.stdout if line.startswith("PORT=")), "")

@@ -65,7 +65,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["agents", "ui", "utils"]
+source = ["agents", "ui", "utils", "knowledge_graph"]
 
 [tool.coverage.report]
 show_missing = true
@@ -82,7 +82,7 @@ select = ["E9", "F63", "F7", "F82", "W605"]
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
-include = ["ui/routers", "tests"]
+include = ["ui/routers", "tests", "knowledge_graph"]
 exclude = ["data", "dist"]
 venvPath = "."
 venv = ".venv"

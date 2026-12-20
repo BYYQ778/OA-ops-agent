@@ -1024,7 +1024,7 @@ def _get_kg_store():
 
 
 @legacy_router.post("/api/kg/search")
-def api_kg_search(query: str = Form(...), entity_type: str = Form(None)):
+def api_kg_search(query: str = Form("", max_length=200), entity_type: str = Form(None)):
     """搜索知识图谱中的实体（按名称/描述）。"""
     store = _get_kg_store()
     if store is None:
@@ -1042,7 +1042,9 @@ def api_kg_search(query: str = Form(...), entity_type: str = Form(None)):
 
 
 @legacy_router.post("/api/kg/explore")
-def api_kg_explore(node_id: str = Form(...), depth: int = Form(2)):
+def api_kg_explore(node_id: str = Form(..., max_length=100), depth: int = Form(2, ge=0),
+                   mode: str = Form("all"), relation: str = Form(""), minimum: float = Form(0, ge=0, le=1),
+                   offset: int = Form(0, ge=0)):
     """提取以指定节点为中心的子图（供可视化）。"""
     store = _get_kg_store()
     if store is None:
@@ -1050,12 +1052,24 @@ def api_kg_explore(node_id: str = Form(...), depth: int = Form(2)):
             {"error": "知识图谱不可用"},
             status_code=503,
         )
-    subgraph = store.extract_subgraph(node_id, depth=min(depth, 5))
+    from knowledge_graph.retriever import VIEWS, RELATIONS
+    if mode not in VIEWS or (relation and relation not in RELATIONS):
+        raise HTTPException(422, "不支持的图谱筛选")
+    if hasattr(store, "overview"):
+        if node_id == "*":
+            subgraph = store.overview(mode, relation, minimum, offset)
+        else:
+            subgraph = store.extract_subgraph(node_id, depth, mode, relation, minimum)
+    elif node_id == "*":
+        subgraph = {"nodes": store.search_nodes("", limit=60), "edges": []}
+    else:
+        subgraph = store.extract_subgraph(node_id, depth=min(depth, 5))
     return {"subgraph": subgraph}
 
 
 @legacy_router.post("/api/kg/path")
-def api_kg_path(source: str = Form(...), target: str = Form(...)):
+def api_kg_path(source: str = Form(..., max_length=160), target: str = Form(..., max_length=160),
+                mode: str = Form("semantic")):
     """查找两个实体之间的最短路径。"""
     store = _get_kg_store()
     if store is None:
@@ -1063,7 +1077,11 @@ def api_kg_path(source: str = Form(...), target: str = Form(...)):
             {"error": "知识图谱不可用"},
             status_code=503,
         )
-    result = store.find_shortest_path(source, target)
+    from knowledge_graph.retriever import VIEWS
+    if mode not in VIEWS:
+        raise HTTPException(422, "不支持的路径类型")
+    result = (store.find_shortest_path(source, target, mode) if hasattr(store, "overview")
+              else store.find_shortest_path(source, target))
     if result.get("error"):
         return {"error": result["error"], "path": [], "length": -1}
     return {"path": result["path"], "length": result["length"], "nodes": result.get("nodes", []), "edges": result.get("edges", [])}
@@ -1079,6 +1097,10 @@ def api_kg_stats():
             "message": "知识图谱不可用。请先导入文档或启用 kg.enabled。",
         }
     stats = store.get_stats()
+    if hasattr(store, "overview"):
+        from knowledge_graph.schema import RELATIONS
+        stats["labels"] = {k: v[0] for k, v in RELATIONS.items()}
+    stats.pop("storage_dir", None)
     stats["available"] = True
     return stats
 

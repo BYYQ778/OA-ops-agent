@@ -1291,3 +1291,19 @@ button:disabled { opacity:.56; cursor:not-allowed; }
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { transition:none !important; animation:none !important; }
 }
+
+.kg-tools, #kg-graph-card > div:first-child, #kg-graph-card > div:first-child > div,
+#sub-kb-graph .input-row, #kg-graph-card .kg-graph-legend { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.kg-tools select { width:auto; min-width:115px; padding:7px 9px; border-radius:7px; background:var(--bg); color:var(--text-primary); border:1px solid var(--border-color); }
+.kg-note { color:var(--text-secondary); font-size:13px; line-height:1.6; margin:10px 0; }
+#kg-graph-container { height:500px; overflow:hidden; }
+#kg-node-detail { overflow-wrap:anywhere; }
+#kg-node-detail blockquote { border-left:3px solid #187d89; margin:12px 0; padding:8px; background:var(--bg-secondary); }
+#kg-main-area > div:first-child, #sub-kb-graph input { min-width:0; }
+@media(max-width:800px) {
+  #kg-main-area { flex-direction:column; }
+  #kg-node-detail { width:100%!important; min-width:0!important; }
+  #kg-graph-container { min-height:350px; height:350px; }
+  #sub-kb-graph input { flex-basis:100%!important; }
+  #sub-kb-graph .kg-tools select { flex:1; }
+}

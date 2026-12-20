@@ -318,6 +318,7 @@ def analyze_incident(
     retriever: Optional[KbRetriever] = None,
     history: Optional[Sequence[Mapping[str, Any]]] = None,
     llm_narrator: Optional[Callable[[str], str]] = None,
+    graph_store: Optional[Any] = None,
 ) -> DiagnosisReport:
     """执行只读根因诊断，返回 DiagnosisReport（确定性；增强项均可降级）。"""
     started = time.perf_counter()
@@ -366,7 +367,12 @@ def analyze_incident(
         except Exception as exc:  # noqa: BLE001 - 检索失败不阻断诊断
             hits = []
             meta["kb_error"] = str(exc)[:200]
+        cited_chunks = set()
         for hit in hits[:KB_TOP_K]:
+            key = (hit.doc, hit.chunk_uid or hit.text.strip())
+            if key in cited_chunks:
+                continue
+            cited_chunks.add(key)
             target = _best_candidate_for(hit.text, candidates)
             if target is None:
                 continue
@@ -452,6 +458,14 @@ def analyze_incident(
             alternatives = candidates
 
     suggestions = _suggestions_for(root or (candidates[0] if candidates else None))
+    if graph_store is not None and candidates:
+        try:
+            from knowledge_graph.diagnosis import graph_hints
+            hints = graph_hints(graph_store, [c.cause_id for c in candidates[:3]])
+            if hints:
+                meta["graph_hints"] = hints
+        except Exception as exc:
+            meta["graph_error"] = type(exc).__name__
 
     meta.update(
         {

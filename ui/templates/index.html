@@ -335,7 +335,7 @@ try { document.documentElement.dataset.theme = localStorage.getItem('oa-ops-them
     <!-- Sub-tabs -->
     <div class="sub-tabs">
       <button class="sub-tab active" onclick="switchKBSubTab('docs', this)">文档管理</button>
-      <button class="sub-tab" onclick="switchKBSubTab('graph', this)">图谱探索</button>
+      <button class="sub-tab" id="kg-tab" onclick="switchKBSubTab('graph', this)">图谱探索</button>
     </div>
 
     <!-- Sub-page: 文档管理 -->
@@ -368,12 +368,39 @@ try { document.documentElement.dataset.theme = localStorage.getItem('oa-ops-them
     <div class="sub-page" id="sub-kb-graph">
       <!-- 搜索 -->
       <div class="ops-card">
-        <h4>🔍 实体搜索</h4>
+        <h4>运维知识图谱</h4>
+        <div class="kg-tools">
+          <select aria-label="图谱视图" id="kg-mode" onchange="kgChangeMode()">
+            <option value="all">全局知识</option><option value="semantic">语义关系</option>
+            <option value="topology">系统依赖</option><option value="fault">故障与排查</option>
+            <option value="impact">影响范围</option>
+          </select>
+          <select aria-label="关系类型" id="kg-relation" onchange="kgRefresh()"><option value="">全部关系</option></select>
+          <select aria-label="证据筛选" id="kg-minimum" onchange="kgRefresh()">
+            <option value="0">全部证据</option><option value="0.75">有原文依据</option><option value="0.9">抽取分 ≥ 0.9</option>
+          </select>
+          <button class="btn btn-secondary btn-sm" onclick="kgLoadFullGraph()">浏览关系</button>
+          <button id="kg-prev" class="btn btn-secondary btn-sm" onclick="kgPage(-60)" disabled>上一页</button>
+          <button id="kg-next" class="btn btn-secondary btn-sm" onclick="kgPage(60)" disabled>下一页</button>
+        </div>
+        <p class="kg-note" id="kg-note">图谱来自文档。点击连线查看原文，虚线仅表示历史共现。</p>
         <div class="input-row">
           <input type="text" id="kg-search-query" placeholder="搜索实体名称，如「Nginx」「MySQL」..." style="flex:1;" onkeydown="if(event.key==='Enter')kgSearch()">
           <select id="kg-search-type" style="width:140px;">
             <option value="all">全部类型</option>
-            <option value="TECHNOLOGY">技术</option>
+            <option value="SYSTEM">业务系统</option>
+            <option value="SERVICE">服务</option>
+            <option value="DATABASE">数据库</option>
+            <option value="HOST">主机</option>
+            <option value="COMPONENT">组件</option>
+            <option value="CONFIG">配置项</option>
+            <option value="FILE">文件</option>
+            <option value="ERROR">错误</option>
+            <option value="SYMPTOM">现象</option>
+            <option value="CAUSE">原因</option>
+            <option value="CHECK">检查</option>
+            <option value="SOLUTION">处置</option>
+            <option value="TECHNOLOGY">历史技术</option>
             <option value="ORGANIZATION">组织</option>
             <option value="PERSON">人员</option>
             <option value="LOCATION">位置</option>
@@ -390,17 +417,15 @@ try { document.documentElement.dataset.theme = localStorage.getItem('oa-ops-them
           <h4 style="margin:0;">🕸️ 关系图谱 <span id="kg-graph-info" style="font-size:12px;color:var(--text-secondary);font-weight:400;"></span></h4>
           <div style="display:flex;gap:6px;">
             <button class="btn btn-secondary btn-sm" id="kg-back-btn" onclick="kgGoBack()" disabled>↩ 返回</button>
-            <button class="btn btn-secondary btn-sm" onclick="kgToggleView()" title="切换卡片/图谱视图">卡片</button>
-            <button class="btn btn-secondary btn-sm" onclick="kgLoadFullGraph()" title="加载全部实体">全图</button>
+            <button class="btn btn-secondary btn-sm" id="kg-toggle" onclick="kgToggleView()" title="切换卡片/图谱视图">卡片</button>
+            <button class="btn btn-secondary btn-sm" onclick="kgLoadFullGraph()" title="按页浏览关系">总览</button>
             <button class="btn btn-secondary btn-sm" onclick="kgToggleFullscreen()" title="全屏展示">全屏</button>
           </div>
         </div>
-        <div class="kg-graph-legend" style="margin-bottom:6px;">
-          <span><span class="kg-graph-dot" style="background:#5b9bd5;"></span> 技术</span>
-          <span><span class="kg-graph-dot" style="background:#e0a040;"></span> 组织</span>
-          <span><span class="kg-graph-dot" style="background:#9b7ec4;"></span> 人员</span>
-          <span><span class="kg-graph-dot" style="background:#5aaa8c;"></span> 位置</span>
-          <span><span class="kg-graph-dot" style="background:#8e98a8;"></span> 概念</span>
+        <div class="kg-graph-legend kg-note">
+          <span style="color:#187d89">● 服务</span><span style="color:#6347c0">■ 数据库</span>
+          <span style="color:#a35e19">● 配置</span><span style="color:#b52e52">◆ 故障</span>
+          <span style="color:#168369">▲ 检查</span><span>虚线为历史共现</span>
         </div>
         <div style="display:flex;gap:10px;" id="kg-main-area">
           <div style="position:relative;flex:1;">
