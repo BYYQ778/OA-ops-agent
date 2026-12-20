@@ -11,7 +11,7 @@ from threading import RLock
 import networkx as nx
 
 from utils.kg_store import KGStore
-from .extractor import canonical, family, validate_rows
+from .extractor import canonical, family, supported, validate_rows
 from .schema import Chunk, RELATIONS
 from .retriever import QueryMixin
 
@@ -115,7 +115,12 @@ class Store(QueryMixin):
             if self.deployment and ref.get("deployment") != self.deployment:
                 raise ValueError("图谱与当前部署不符")
             for row in json.loads(rows):
-                _insert(graph, Fact.model_validate(row), ref)
+                fact = Fact.model_validate(row)
+                # Older releases accepted negative clauses. Keep the database intact.
+                if fact.relation not in {"CONFIGURED_BY", "HAS_PARAMETER"} and not supported(fact, fact.evidence):
+                    counts["rejected"] += 1
+                    continue
+                _insert(graph, fact, ref)
                 counts["evidence"] += 1
         graph.graph.update(counts)
         graph.graph["revision"] = db.execute("SELECT revision FROM state").fetchone()[0]

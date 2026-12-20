@@ -44,15 +44,21 @@ CUES = {
     "CONFIGURED_BY": "配置|设置|定义",
     "HAS_PARAMETER": "参数|配置项|设置|上限",
     "LOGGED_IN": "记录|日志|写入",
-    "MAY_CAUSE": "导致|造成|引发|引起|触发|致使|出现",
+    "MAY_CAUSE": "导致|造成|引发|引起|触发|致使",
     "MANIFESTS_AS": "表现|现象|出现|报错|返回",
     "DIAGNOSED_BY": "检查|排查|核对|查看|确认|查询|检测",
     "RESOLVED_BY": "解决|处理|恢复|修复|缓解|调整|扩容|清理|重启",
     "AFFECTS": "影响|波及",
 }
 NEGATED = re.compile(
+    r"未获证实|未得到证实|判断有误|判断错误|结论错误|说法错误|不属实|事实不符|未经证实|未必|不能断定|"
+    r"并未|从未|不一定|不成立|否定|是否|无证据|尚无|尚待|待确认|有待|不能证明|未确认|未证明|未必|"
+    r"(?:不|未)(?:会|曾|直接|间接|实际|再|能|有)*(?:导致|造成|引发|引起|触发|致使|影响|出现|连接|依赖|部署|解决|恢复)|"
     r"排除|不再|不曾|否认|并不|未能|无关|未发现|并非|不是|无需|不(?:会|能|依赖|导致|应|存在|需要|可能)|没有|未证实|尚未|禁止|假设|例如|[?？]|not\b",
     re.I,
+)
+CAUSAL_LINK = re.compile(
+    rf"(?:很可能|可能|往往|通常|容易|会|可|直接|间接|偶尔|也|还|将){{0,4}}(?:{CUES['MAY_CAUSE']})(?:了|出现)?"
 )
 CONDITION = re.compile(r"如果|仅当|当.+时|若|前提|条件下|除非|只有|在.+情况下")
 SECRET = re.compile(r"(?i)(password|密码|api[_-]?key|authorization|token)\s*[:=]")
@@ -97,7 +103,7 @@ def supported(f: Fact, text: str) -> bool:
         return False
     context = re.split(r"[。！\n]", text[:start])[-1] + f.evidence
     context += re.split(r"[。！\n]", text[start + len(f.evidence) :])[0] if not f.evidence.endswith("。") else ""
-    if NEGATED.search(context) or SECRET.search(context) or CONDITION.search(context):
+    if NEGATED.search(normal(context)) or SECRET.search(context) or CONDITION.search(normal(context)):
         return False
     quote = normal(f.evidence.rstrip("。"))
     if re.search(r"[。；;\n]", f.evidence.strip("。")):
@@ -109,6 +115,8 @@ def supported(f: Fact, text: str) -> bool:
         return False
     # Directional relations require a matching predicate between the two mentions.
     region = quote[pos + len(a) : end]
+    if f.relation == "MAY_CAUSE":
+        return bool(CAUSAL_LINK.fullmatch(region))
     if f.relation in {"DIAGNOSED_BY", "RESOLVED_BY", "HAS_PARAMETER", "CONFIGURED_BY"}:
         region = quote
     return bool(re.search(CUES[f.relation], region))
@@ -270,7 +278,7 @@ def explicit_rows(text):
         if t == "CAUSE":
             a = re.sub(r"(?:会(?:直接|间接|往往)?|直接|间接|往往|的)$", "", a).strip()
         if t == "CAUSE" and not re.search(
-            r"耗尽|异常|无响应|溢出|不足|写满|失败|超时|过高|冲突|占满|升高|满$|错误|过期|中断|故障|不可用|积压|中止|泄漏|过多|阻塞|延迟|停止|过载",
+            r"耗尽|异常|未运行|无响应|溢出|不足|写满|失败|超时|过高|冲突|占满|升高|满$|错误|过期|中断|故障|不可用|积压|中止|泄漏|过多|阻塞|延迟|停止|过载",
             a,
         ):
             continue
@@ -296,7 +304,7 @@ def candidate_sentences(text: str):
         if (
             line
             and any(re.search(pattern, line) for pattern in CUES.values())
-            and not NEGATED.search(line)
+            and not NEGATED.search(normal(line))
             and not SECRET.search(line)
             and not CONDITION.search(line)
         ):
