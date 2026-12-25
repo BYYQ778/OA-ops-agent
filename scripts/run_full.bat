@@ -1,6 +1,12 @@
 @echo off
-cd /d "%~dp0.."
-@echo off
-set PYTHONIOENCODING=utf-8
-cd /d E:\YunweiAgent\oa-ops-agent
-env_new\Scripts\python.exe main.py
+setlocal
+if /I "%~1"=="/?" goto help
+cd /d "%~dp0.." || exit /b 1
+set "PY=python.exe"
+if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+if exist "env_new\Scripts\python.exe" set "PY=env_new\Scripts\python.exe"
+"%PY%" -E -s -X utf8 main.py --host 127.0.0.1
+exit /b %errorlevel%
+:help
+echo Usage: run_full.bat - local console server
+exit /b 0

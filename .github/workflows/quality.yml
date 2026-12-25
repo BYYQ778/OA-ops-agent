@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Reject tracked runtime data and private files
+        run: python scripts/check_artifacts.py
       - name: Install core and development dependencies
         run: uv sync --locked --dev
       - name: Ruff
@@ -43,7 +45,7 @@ jobs:
           node --check ui/static/dashboard.js
           node --check ui/static/workspace.js
       - name: Compile Python sources
-        run: uv run python -m compileall -q agents ui utils scripts main.py desktop_app.py
+        run: uv run python -m compileall -q agents knowledge_graph ui utils scripts main.py desktop_app.py
 
   docker-core:
     runs-on: ubuntu-latest
@@ -51,6 +53,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build core image without model extras
         run: docker build --target core -t oa-ops-agent:core .
+      - name: Build and reopen a graph inside the core image
+        run: docker run --rm --network none -i oa-ops-agent:core python - < scripts/check_container_graph.py
       - name: Smoke-test core image health endpoint
         shell: bash
         run: |

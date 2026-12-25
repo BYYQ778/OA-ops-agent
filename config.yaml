@@ -16,7 +16,7 @@ llm:
 
   # 本地离线模型（provider=ollama 时生效）
   ollama:
-    base_url: http://localhost:11434/v1
+    base_url: http://127.0.0.1:11434/v1  # 与本机 Ollama 的 IPv4 监听地址一致
     model: qwen3:8b  # 推荐: qwen2.5:7b / deepseek-r1:8b / llama3:8b
     api_key: ollama  # Ollama 不需要真key，填任意值即可
 
@@ -163,6 +163,7 @@ knowledge_base:
   # Agentic RAG — LangGraph ReAct 多步推理
   agentic_rag:
     enabled: true
+    fast_definitions: true       # 首轮定义题需在高排名原文中命中术语，保留证据门
     max_reasoning_steps: 5
     parallel_workers: 5
     batch_max_questions: 20

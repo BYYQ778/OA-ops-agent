@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from .extractor import candidate_sentences, extract_group
 from .schema import Chunk
 
@@ -18,6 +20,18 @@ def as_chunk(doc, deployment=""):
         section=m.get("section", ""),
         page=m.get("page"),
     )
+
+
+def original_chunks(collection, deployment):
+    """An incomplete vector record cannot verify a quote, but need not disable the graph."""
+    for text, meta in zip(collection.get("documents") or [], collection.get("metadatas") or []):
+        if not isinstance(meta, dict) or not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            chunk = as_chunk(SimpleNamespace(page_content=text, metadata=meta), deployment)
+        except (KeyError, ValueError):
+            continue
+        yield chunk
 
 
 class Builder:

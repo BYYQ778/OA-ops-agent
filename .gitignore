@@ -8,6 +8,8 @@ build/
 /dist-*/
 /build-*/
 /pytest-of-*/
+/jieba.cache
+/torchinductor_*/
 *.spec
 
 # 虚拟环境

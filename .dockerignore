@@ -29,6 +29,8 @@ uploads/
 dist-*/
 build-*/
 pytest-of-*/
+jieba.cache
+torchinductor_*/
 .env.*
 **/.env
 **/.env.*

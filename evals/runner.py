@@ -119,6 +119,15 @@ def run_pipeline(
     return {"outcomes": outcomes, "hits": hits_dump}
 
 
+def _check_destinations(index: Path, report: Path) -> None:
+    roots = {Path(__file__).resolve().parents[1] / "data"}
+    if configured := os.environ.get("OA_DATA_DIR"):
+        roots.add(Path(configured).resolve())
+    for destination in (index, index / "legacy", index / "hybrid", report, report.parent / "latest.json"):
+        if any(destination.resolve().is_relative_to(root.resolve()) for root in roots):
+            raise ValueError("Evaluation cannot write to an application data directory")
+
+
 def run_evaluation(
     *,
     dataset_path: Path,
@@ -131,6 +140,11 @@ def run_evaluation(
     rebuild: bool = True,
 ) -> Dict[str, Any]:
     """全量评测。返回结果 dict，并按 out_path 落盘（默认 evals/results/rag-eval-<ts>.json）。"""
+    if out_path is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out_path = Path(index_dir).parent / "evals" / "results" / f"rag-eval-{stamp}.json"
+    out_path = Path(out_path)
+    _check_destinations(Path(index_dir), out_path)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
@@ -189,10 +203,6 @@ def run_evaluation(
         ],
     }
 
-    if out_path is None:
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        out_path = Path(index_dir).parent / "evals" / "results" / f"rag-eval-{stamp}.json"
-    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     latest = out_path.parent / "latest.json"

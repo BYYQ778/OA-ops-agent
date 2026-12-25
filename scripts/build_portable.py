@@ -9,6 +9,13 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+if __package__:
+    from .check_artifacts import verify_bundle
+    from .export_release import export, reviewed_files
+else:
+    from check_artifacts import verify_bundle
+    from export_release import export, reviewed_files
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -44,6 +51,11 @@ def main() -> None:
     work.mkdir(parents=True, exist_ok=False)
     print(f"Output: {dist}", flush=True)
     env = build_environment(work)
+    for package in ("ui", "agents", "utils", "knowledge_graph"):
+        verify_bundle(ROOT / package)
+    source = work / "runtime"
+    export(ROOT, source, "update", approved=reviewed_files(ROOT))
+    env["OA_BUILD_ASSETS"] = str(source / "app" / "ui")
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "oa_agent.spec", "--log-level", "WARN",
          "--distpath", str(dist), "--workpath", str(work)],
@@ -51,17 +63,12 @@ def main() -> None:
     )
     bundle = dist / "OA运维Agent"
     exe = bundle / "OA运维Agent.exe"
-    private_files = any(p.name.lower() in {".env", "ops-v2.sqlite3", "nodes.jsonl", "edges.jsonl", "oa_ops.db", "oa_ops.db-wal", "oa_ops.db-shm"}
-                        for p in bundle.rglob("*"))
-    if not exe.is_file() or not exe.stat().st_size or private_files:
-        raise RuntimeError("Missing executable or unexpected private configuration")
+    if not exe.is_file() or not exe.stat().st_size:
+        raise RuntimeError("Missing executable")
     verify_tk_runtime(bundle)
     external = bundle / "app"
-    external.mkdir()
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".env", "*.log")
-    for package in ("ui", "agents", "utils", "knowledge_graph"):
-        shutil.copytree(ROOT / package, external / package, ignore=ignore)
-    shutil.copy2(ROOT / "main.py", external / "main.py")
+    shutil.move(source / "app", external)
+    verify_bundle(bundle)
     with exe.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     print(f"Verified: {exe}\nSHA256: {digest}")

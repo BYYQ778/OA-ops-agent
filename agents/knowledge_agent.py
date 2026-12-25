@@ -19,6 +19,9 @@ RAG流程：
 
 import os
 import hashlib
+import re
+import time
+from urllib.parse import urlsplit
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -94,6 +97,39 @@ class RouterDecision(BaseModel):
 # ========== 文档分块配置 ==========
 CHUNK_SIZE = 500        # 每块最多500字
 CHUNK_OVERLAP = 50      # 相邻块重叠50字，保持上下文连贯
+
+
+def _quick_model(llm, key, url, model):
+    """Disable thinking only on local Qwen3, without mutating the shared client."""
+    if (key == "ollama" and urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
+            and model.lower().split(":")[0] == "qwen3"):
+        return llm.model_copy(update={"reasoning_effort": "none", "max_tokens": 512})
+    return llm
+
+
+def _definition_hits(question, history, hits):
+    """Narrow evidence only after the retriever's original refusal gate has passed."""
+    if history or len(question) > 64 or re.search(
+        r"故障|原因|异常|排查|诊断|失败|报错|影响|依赖|关系|区别|对比|风险|步骤|如何|为什么|怎么办|怎么|解决|分析|超时",
+        question,
+    ):
+        return []
+    q = re.sub(r"^请问\s*", "", question.strip().rstrip("？?。").strip())
+    match = re.fullmatch(r"(?:什么是\s*(.+)|(.+?)(?:是什么(?:意思)?|的定义|的含义)|(?:解释一下|介绍一下)(.+))", q)
+    if not match:
+        return []
+    term = next(x for x in match.groups() if x).strip()
+    if not re.fullmatch(r"[\w.+#/-][\w .+#/-]{1,39}", term):
+        return []
+    matches = [h for h in hits if term.casefold() in h.text.casefold()]
+    if not matches or matches[0] not in hits[:2]:
+        return []
+    selected = []
+    for hit in matches[:3]:
+        if len(format_citations([*selected, hit])) > 1800:
+            break
+        selected.append(hit)
+    return selected
 
 
 class KnowledgeBaseAgent:
@@ -187,6 +223,8 @@ class KnowledgeBaseAgent:
             max_tokens=2048,
         )
 
+        self._quick_llm = _quick_model(self.llm, llm_api_key, llm_base_url, llm_model)
+
         # ---- 初始化知识图谱（可选，config 控制）----
         self.kg_store = None
         self.kg_builder = None
@@ -227,11 +265,14 @@ class KnowledgeBaseAgent:
 
             if app_config.get("knowledge_base.kg.semantic", True):
                 from knowledge_graph.store import Store
-                from knowledge_graph.builder import Builder
+                from knowledge_graph.builder import Builder, original_chunks
                 from knowledge_graph.extractor import Extractor
                 self.kg_store = Store(storage_dir, deployment=DEPLOYMENT)
-                current = self.vector_store.get(include=["metadatas"])
+                check_old = self.kg_store.get_stats().get("unverified_causes", 0) > 0
+                current = self.vector_store.get(include=["metadatas", "documents"] if check_old else ["metadatas"])
                 self.kg_store.reconcile(current.get("metadatas") or [])
+                if check_old:
+                    self.kg_store.verify_legacy_causes(original_chunks(current, DEPLOYMENT))
                 model = None if app_config.get("knowledge_base.kg.extraction") == "rules" else self.llm
                 self.kg_builder = Builder(self.kg_store, Extractor(model, provider))
                 if app_config.get("knowledge_base.kg.graph_search", True):
@@ -284,11 +325,10 @@ class KnowledgeBaseAgent:
 3. explore_graph — 探索图谱中某个实体的邻居，发现关联概念
 
 ## 决策流程
-每次收到用户问题后，按以下步骤操作：
-- 第一步：使用 search_kb 做宽泛的语义检索
-- 第二步：使用 search_kg 查找问题中涉及的关键实体
-- 第三步：如发现有价值的实体，用 explore_graph 探索其关联
-- 第四步：综合所有信息，给出最终答案
+初始知识库检索已经完成。已有证据充足时直接选择 answer，不重复相同查询。
+- 缺少关键文档时，用更具体的检索词调用 search_kb。
+- 需要核对实体或依赖关系时，使用 search_kg 或 explore_graph。
+- 没有进一步可查的线索时选择 answer，由回答节点判断是否拒答。
 
 ## 回答规则
 - **只能**基于检索到的内容回答，禁止使用外部知识
@@ -337,6 +377,7 @@ class KnowledgeBaseAgent:
             kb_context: str
             kg_context: str
             reasoning_steps: int
+            direct: bool
             next_action: str
             final_answer: str
             history: str
@@ -344,16 +385,17 @@ class KnowledgeBaseAgent:
             visited: list
 
         # ---- Router Node ----
-        def router_node(state: dict) -> dict:
+        def router_node(state: dict, writer: StreamWriter) -> dict:
             has_kg = graph_ready()
             step = state.get("reasoning_steps", 0) + 1
             max_steps = min(8, max(1, int(self._get_agentic_config("max_reasoning_steps", 5))))
-            if state.get("kb_context") and not has_kg:
+            if state.get("direct") or (state.get("kb_context") and not has_kg):
                 return {"next_action": "answer", "reasoning_steps": step}
 
             if step > max_steps:
                 return {"next_action": "answer", "reasoning_steps": step}
 
+            writer({"stage": "router"})
             # 构建 router prompt
             tool_list = "search_kb, answer"
             if has_kg:
@@ -402,7 +444,8 @@ class KnowledgeBaseAgent:
             }
 
         # ---- search_kb Node ----
-        def search_kb_node(state: dict) -> dict:
+        def search_kb_node(state: dict, writer: StreamWriter) -> dict:
+            writer({"stage": "retrieve"})
             query = state.get("_tool_input", state["question"])
             result = kb._retrieve(query)
             if not result or result.refused or not result.hits:
@@ -412,7 +455,8 @@ class KnowledgeBaseAgent:
             return {"kb_context": (existing + "\n\n" + ctx).strip(), "_tool_input": ""}
 
         # ---- search_kg Node ----
-        def search_kg_node(state: dict) -> dict:
+        def search_kg_node(state: dict, writer: StreamWriter) -> dict:
+            writer({"stage": "graph"})
             if not graph_ready():
                 return {}
             query = state.get("_tool_input", state["question"])
@@ -421,7 +465,8 @@ class KnowledgeBaseAgent:
             return {"kg_context": (existing + "\n\n" + ctx).strip(), "_tool_input": ""}
 
         # ---- explore_graph Node ----
-        def explore_graph_node(state: dict) -> dict:
+        def explore_graph_node(state: dict, writer: StreamWriter) -> dict:
+            writer({"stage": "graph"})
             if not graph_ready():
                 return {}
             query = state.get("_tool_input", state["question"])
@@ -470,13 +515,17 @@ class KnowledgeBaseAgent:
 2. 引用资料时必须使用《文档名》格式（如"根据《xxx手册.md》"），可同时标注 [参考资料N]；
 3. 若检索资料与问题无关或不足以回答，必须仅回复："抱歉，知识库中未找到相关信息，请补充相关文档后重试。"，不得给出资料以外的具体建议。"""
 
+            writer({"stage": "answer"})
+            direct = state.get("direct", False)
+            if direct:
+                answer_prompt += "\n4. 用两到四句话简明解释概念并保留出处，不要展开无关章节。"
             answer = ""
             try:
                 # 流式生成：writer 把 token 推给 stream_mode="custom" 的消费者
                 for chunk in kb._answer_chunks([
                     {"role": "system", "content": "你是一个 OA 运维知识库助手。严格基于提供的检索信息回答，禁止编造；引用使用《文档名》格式，资料不足时按回答要求明确拒答。" + UNTRUSTED_DATA_GUARD},
                     {"role": "user", "content": answer_prompt},
-                ]):
+                ], direct=direct):
                     token = ""
                     content = getattr(chunk, "content", chunk)
                     if isinstance(content, list):
@@ -536,9 +585,10 @@ class KnowledgeBaseAgent:
         self.agentic_graph = builder.compile()
         logger.info(f"Agentic RAG (LangGraph ReAct) 已就绪" + (" (含 KG)" if graph_ready() else " (仅向量检索)"))
 
-    def _answer_chunks(self, messages):
+    def _answer_chunks(self, messages, *, direct=False):
+        model = getattr(self, "_quick_llm", self.llm) if direct else self.llm
         with measured("model", "answer"):
-            for chunk in self.llm.stream(messages):
+            for chunk in model.stream(messages):
                 observe_usage(chunk)
                 yield chunk
 
@@ -547,9 +597,10 @@ class KnowledgeBaseAgent:
 
         Returns: (RouterDecision | None, raw_text)
         """
+        model = getattr(self, "_quick_llm", self.llm)
         if self._structured_ok is not False:
             try:
-                out = self.llm.with_structured_output(RouterDecision).invoke(messages)
+                out = model.with_structured_output(RouterDecision).invoke(messages)
                 self._structured_ok = True
                 if isinstance(out, RouterDecision):
                     return out, ""
@@ -562,7 +613,7 @@ class KnowledgeBaseAgent:
                 self._structured_ok = False
                 logger.info(f"路由结构化输出不可用，改用文本 JSON 解析: {e}")
         try:
-            resp = self.llm.invoke(messages)
+            resp = model.invoke(messages)
             observe_usage(resp)
         except Exception as e:
             logger.warning(f"Router LLM 调用失败: {e}")
@@ -905,7 +956,7 @@ class KnowledgeBaseAgent:
 
     # ========== 对话 Chatbot ==========
 
-    def chat(self, message: str, conversation_id: str = "default", stream: bool = False):
+    def chat(self, message: str, conversation_id: str = "default", stream: bool = False, *, progress=False):
         """
         多轮对话问答（带记忆，持久化到 SQLite）。
 
@@ -913,6 +964,7 @@ class KnowledgeBaseAgent:
             message: 用户当前消息
             conversation_id: 对话 ID（不同 ID 独立记忆）
             stream: 为 True 时返回生成器，逐 token 产出回答（SSE 流式用）
+            progress: 流式输出中额外发送阶段字典，仅用于显示，不保存到对话
 
         Returns:
             stream=False 返回完整回答字符串；stream=True 返回生成器
@@ -935,7 +987,7 @@ class KnowledgeBaseAgent:
 
         # 流式模式：返回生成器（由 SSE 端点逐 token 消费）
         if stream:
-            return self._chat_stream(message, chat_context, conversation_id, history)
+            return self._chat_stream(message, chat_context, conversation_id, progress=progress)
 
         # ---- Agentic RAG 路径 ----
         if self.agentic_graph is not None:
@@ -989,7 +1041,7 @@ class KnowledgeBaseAgent:
     def _format_chat_history(self, history: List[Dict], max_turns: int = 10) -> str:
         """将对话历史格式化为上下文字符串。"""
         if not history:
-            return "（这是对话的第一轮）"
+            return ""
 
         recent = history[-max_turns * 2:]  # 每轮 = user + assistant
         lines = ["## 对话历史"]
@@ -1046,17 +1098,24 @@ class KnowledgeBaseAgent:
                 f"[检索模式] 以下是与您问题相关的知识库内容（LLM暂不可用，请自行参考）：\n\n"
                 f"{context}"
             )
-    def _chat_stream(self, message: str, chat_context: str, conversation_id: str, history: List[Dict]):
-        """Persist only complete turns, never an interrupted partial model answer."""
-        stream = self._stream_agentic if self.agentic_graph is not None else self._stream_legacy
+    def _chat_stream(self, message: str, chat_context: str, conversation_id: str, *, progress=False):
+        """Persist only complete turns, never progress events or a partial answer."""
+        if progress:
+            yield {"stage": "retrieve"}
+        if self.agentic_graph is not None:
+            stream = self._stream_agentic(message, chat_history=chat_context, progress=progress)
+        else:
+            stream = self._stream_legacy(message, chat_history=chat_context)
         parts = []
-        for chunk in stream(message, chat_history=chat_context):
-            parts.append(chunk)
+        for chunk in stream:
+            if isinstance(chunk, str):
+                parts.append(chunk)
             yield chunk
         if parts:
             db.save_turn(conversation_id, message, "".join(parts))
 
-    def _stream_agentic(self, question: str, chat_history: str = ""):
+    def _stream_agentic(self, question: str, chat_history: str = "", *, progress=False):
+        started = time.monotonic()
         pre = self._retrieve(question)
         if pre is None:
             yield "[检索失败] 暂时无法获取可靠证据，请检查知识库状态。"
@@ -1065,8 +1124,13 @@ class KnowledgeBaseAgent:
             metrics.inc("oa_agent_refusals_total")
             yield pre.refuse_message or DEFAULT_REFUSE_MESSAGE
             return
-        evidence = format_citations(pre.hits)[:12000]
+        direct_hits = (_definition_hits(question, chat_history, pre.hits)
+                       if self._get_agentic_config("fast_definitions", True) else [])
+        evidence = format_citations(direct_hits or pre.hits)[:12000]
+        logger.info("问答路径=%s 证据=%d/%d 字符=%d", "direct" if direct_hits else "agent",
+                    len(direct_hits or pre.hits), len(pre.hits), len(evidence))
         state = {
+            "direct": bool(direct_hits),
             "question": question, "history": chat_history[-4000:], "messages": [],
             "kb_context": evidence, "kg_context": "", "reasoning_steps": 0,
             "visited": [("search_kb", " ".join(question.casefold().split()))],
@@ -1074,8 +1138,13 @@ class KnowledgeBaseAgent:
         emitted = False
         try:
             for event in self.agentic_graph.stream(state, stream_mode="custom", config={"recursion_limit": 22}):
+                if progress and (event or {}).get("stage"):
+                    yield {"stage": event["stage"]}
+                    continue
                 token = (event or {}).get("token", "")
                 if token:
+                    if not emitted:
+                        logger.info("问答首段正文耗时=%.3fs", time.monotonic() - started)
                     emitted = True
                     yield token
             if emitted:

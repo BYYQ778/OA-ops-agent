@@ -15,6 +15,8 @@ from .extractor import canonical, family, supported, validate_rows
 from .schema import Chunk, RELATIONS
 from .retriever import QueryMixin
 
+CONTEXT_VERSION = "context1:"
+
 
 def node_id(kind, name, scope):
     return hashlib.sha256(json.dumps([scope, kind, canonical(name)]).encode()).hexdigest()[:24]
@@ -64,6 +66,7 @@ class Store(QueryMixin):
         path.mkdir(parents=True, exist_ok=True)
         self.path = path / "ops-v2.sqlite3"
         self.lock = RLock()
+        self._verified_causes = set()
         with closing(self.connect()) as db, db:
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 2):
                 raise ValueError("unknown graph version")
@@ -108,7 +111,7 @@ class Store(QueryMixin):
                     evidence=[],
                 )
         counts = Counter()
-        for meta, rows, rejected in db.execute("SELECT ref,facts,rejected FROM chunks ORDER BY uid"):
+        for digest, meta, rows, rejected in db.execute("SELECT digest,ref,facts,rejected FROM chunks ORDER BY uid"):
             counts["chunks"] += 1
             counts["rejected"] += rejected
             ref = json.loads(meta)
@@ -116,6 +119,11 @@ class Store(QueryMixin):
                 raise ValueError("图谱与当前部署不符")
             for row in json.loads(rows):
                 fact = Fact.model_validate(row)
+                # A pre-upgrade quote may have lost a retraction after a comma.
+                if fact.relation == "MAY_CAUSE" and not digest.startswith(CONTEXT_VERSION):
+                    if (digest, fact) not in self._verified_causes:
+                        counts["unverified_causes"] += 1
+                        continue
                 # Older releases accepted negative clauses. Keep the database intact.
                 if fact.relation not in {"CONFIGURED_BY", "HAS_PARAMETER"} and not supported(fact, fact.evidence):
                     counts["rejected"] += 1
@@ -136,9 +144,35 @@ class Store(QueryMixin):
             self.graph = snapshot
 
     @staticmethod
-    def digest(chunk):
+    def _source_digest(chunk):
         exclude = set() if chunk.deployment else {"deployment"}
         return hashlib.sha256(chunk.model_dump_json(exclude=exclude).encode()).hexdigest()
+
+    @classmethod
+    def digest(cls, chunk):
+        # Force re-extraction on reimport, including pre-upgrade pending rows.
+        return CONTEXT_VERSION + cls._source_digest(chunk)
+
+    def verify_legacy_causes(self, chunks):
+        """Check old causal quotes against matching original chunks without changing the database."""
+        from .schema import Fact
+
+        with self.lock, closing(self.connect()) as db:
+            old = {}
+            for digest, rows in db.execute(
+                "SELECT digest,facts FROM chunks WHERE digest NOT LIKE ?", (CONTEXT_VERSION + "%",)
+            ):
+                causes = [Fact.model_validate(row) for row in json.loads(rows) if row["relation"] == "MAY_CAUSE"]
+                if causes:
+                    old[digest] = causes
+            verified = set()
+            for chunk in chunks:
+                digest = self._source_digest(chunk)
+                for fact in old.get(digest, ()):
+                    if supported(fact, chunk.text):
+                        verified.add((digest, fact))
+            self._verified_causes = verified
+            self.graph = self._load(db)
 
     def known(self):
         with closing(self.connect()) as db:

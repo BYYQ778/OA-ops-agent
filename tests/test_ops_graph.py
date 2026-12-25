@@ -1,8 +1,13 @@
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
 from agents.incident_rules import CAUSE_CATALOG
+from knowledge_graph.builder import Builder, as_chunk
+from knowledge_graph.extractor import Extractor, canonical, family, validate_rows
 from knowledge_graph.schema import CAUSE_TERMS, KINDS, RELATIONS, Fact
+from knowledge_graph.store import Store
 
 
 def sample(**changes):
@@ -42,9 +47,6 @@ def test_invalid(changes):
         Fact.model_validate(sample(**changes))
 
 
-from knowledge_graph.extractor import Extractor, canonical, family, validate_rows
-
-
 def test_evidence_gate():
     for text in ("OA不依赖MySQL", "如果OA依赖MySQL", "已经排除OA依赖MySQL", "没有该内容", "OA依赖MySQL？"):
         assert not validate_rows([sample()], text).facts
@@ -57,8 +59,8 @@ def test_evidence_gate():
 
 
 def test_extractor_retry():
-    from types import SimpleNamespace
     import json
+    from types import SimpleNamespace
 
     calls = iter(["bad", json.dumps({"facts": [sample()]})])
     llm = SimpleNamespace(invoke=lambda msgs: SimpleNamespace(content=next(calls)))
@@ -68,6 +70,7 @@ def test_extractor_retry():
 
 def test_all_relation_shapes_and_tool_call():
     from types import SimpleNamespace
+
     from evals.ops_facts import SAMPLES
 
     for text, *gold in SAMPLES:
@@ -104,11 +107,6 @@ def test_normalize_service_and_classify_failures():
     assert not validate_rows([sample()], "密码=abc OA依赖MySQL").facts
     for text in ["OA不再依赖MySQL", "已排除磁盘空间不足导致写入失败", "如果OA依赖MySQL"]:
         assert not Extractor().extract(text).facts
-
-
-from knowledge_graph.store import Store
-from knowledge_graph.builder import Builder, as_chunk
-from types import SimpleNamespace
 
 
 def doc(name="a", text="OA依赖MySQL。", index=1):
@@ -239,8 +237,9 @@ def test_reconcile_removes_deleted_vector_evidence(tmp_path):
 
 
 def test_offline_export_restore_never_overwrites(tmp_path):
-    from scripts.graph_snapshot import snapshot, NAME
     import json
+
+    from scripts.graph_snapshot import NAME, snapshot
 
     store = topology(tmp_path)
     out = tmp_path / "export"
@@ -255,8 +254,9 @@ def test_offline_export_restore_never_overwrites(tmp_path):
 
 
 def test_migration_cli_on_readonly_copy(tmp_path, monkeypatch):
-    import sys
     import importlib
+    import sys
+
     from knowledge_graph import migration
 
     docs = [doc("a"), doc("b")]

@@ -864,8 +864,8 @@ function chatSend() {
   appendChatBubble('user', msg);
   input.value = '';
 
-  // 创建回答气泡（先显示"思考中"，收到首个 token 后开始逐字输出）
-  var answerBubbleId = appendChatBubble('assistant', '思考中...', true);
+  // 进度和正文使用同一个气泡，首段正文到达后替换进度。
+  var answerBubbleId = appendChatBubble('assistant', '正在连接知识库…', true);
 
   // 清除欢迎消息
   var welcome = document.querySelector('.chat-welcome');
@@ -875,6 +875,7 @@ function chatSend() {
   var form = new FormData();
   form.append('message', msg);
   form.append('conversation_id', chatConversationId);
+  form.append('progress', 'true');
 
   const cancel = new AbortController();
   const stop = document.getElementById('chat-abort');
@@ -929,6 +930,16 @@ function chatSend() {
         }
         showToast('回答失败', 'error');
         finish();
+        return;
+      }
+      if (payload.stage && !started) {
+        const labels = {
+          retrieve: '正在检索知识库…',
+          router: '正在判断是否需要补充资料…',
+          graph: '正在核对知识图谱…',
+          answer: '正在根据资料生成回答…'
+        };
+        if (bubble && Object.hasOwn(labels, payload.stage)) bubble.textContent = labels[payload.stage];
         return;
       }
       if (payload.delta) {
@@ -1341,7 +1352,7 @@ function switchMode(mode) {
   document.getElementById('mode-api-btn').className = mode==='api' ? 'btn btn-primary' : 'btn btn-secondary';
   if(mode === 'local') {
     document.getElementById('api-key').disabled = true; document.getElementById('api-base').disabled = true; document.getElementById('api-model').disabled = true;
-    document.getElementById('api-key').value = 'ollama'; document.getElementById('api-base').value = 'http://localhost:11434/v1'; document.getElementById('api-model').value = 'qwen3:8b';
+    document.getElementById('api-key').value = 'ollama'; document.getElementById('api-base').value = 'http://127.0.0.1:11434/v1'; document.getElementById('api-model').value = 'qwen3:8b';
     document.getElementById('api-key').placeholder = '离线模式无需填写';
     document.getElementById('mode-status').textContent = '当前：本机离线 · Ollama qwen3:8b';
   } else {

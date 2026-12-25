@@ -39,6 +39,7 @@ COPY main.py config.yaml ./
 COPY ui ./ui
 COPY agents ./agents
 COPY utils ./utils
+COPY knowledge_graph ./knowledge_graph
 ENV OA_AUTH_BYPASS_LOOPBACK=0 OA_CONFIG_READONLY=1
 
 # 创建数据目录

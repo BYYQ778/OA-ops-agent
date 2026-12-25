@@ -1,7 +1,7 @@
 # 架构说明（ARCHITECTURE.md）
 
 > 面向开发者的架构总览：运行形态、处理链、关键机制与扩展点。
-> 配套阅读：README（快速开始）· [docs/API.md](docs/API.md)（接口）· [docs/SECURITY.md](docs/SECURITY.md)（安全）· [docs/reports/](docs/reports/)（评测）
+> 配套阅读：README（快速开始）· [接口手册](API.md) · [安全规范](SECURITY.md)· [docs/reports/](docs/reports/)（评测）
 
 ## 1. 运行形态（同一套代码，三种交付）
 
@@ -41,7 +41,7 @@ flowchart TB
     A["API 层 ui/server.py + ui/routers/<br/>system · auth · incidents · operations 与兼容接口"]
     G["Agent 层 agents/<br/>巡检 · 日志规则 · 知识库问答(RAG2.0) · 根因诊断 · SSL/网络/DB/安全基线 · AI 报告"]
     X["基础设施 utils/<br/>config · database · retrieval · bm25 · chunking · metrics · tracing · scheduler"]
-    S["存储 data/<br/>SQLite · Chroma · 知识图谱 JSONL · uploads/"]
+    S["存储 data/<br/>SQLite · Chroma · 语义图谱 SQLite · uploads/"]
     M["模型层<br/>Ollama/DeepSeek(LLM) · sentence-transformers(嵌入) · CnOCR(OCR)"]
     F --> Gate["请求 ID、指标、来源、身份与角色"]
     Gate --> A
@@ -67,7 +67,9 @@ flowchart TD
     R -->|知识问答| H["读取本会话近期历史并检索"]
     H --> C{"达到证据门槛？"}
     C -->|否| F
-    C -->|是| D{"需要图谱且图谱可用？"}
+    C -->|是| J{"首轮定义题且命中高排名原文？"}
+    J -->|是| A
+    J -->|否| D{"需要图谱且图谱可用？"}
     D -->|否| A["依据资料回答，附引用"]
     D -->|是| P["规划受限动作并观察新证据"]
     P --> B{"重复动作或达到步数限制？"}
@@ -77,6 +79,10 @@ flowchart TD
     Q --> W["校验账号、会话、目标与时效后执行"]
     A --> M["完整问答成对写入 SQLite"]
 ```
+
+`knowledge_base.agentic_rag.fast_definitions` 仅影响首轮定义题。选择直接回答仍需通过检索证据检查并附引用。其余问题可由路由器选择知识库、图谱检索或回答。重复动作和步数限制会结束规划。流式阶段提示只用于展示，完整回答才写入会话。
+
+模型服务由 `utils/ollama_runtime.py` 在后台尝试预热。检测到 NVIDIA 但只使用 CPU 时，仅在本次新启动的独占实例、仍允许重试等条件下尝试一次重启。已在运行的 Ollama 由原有进程管理。
 
 工具执行的授权由应用负责。`utils/execution.py` 为 18 种只读工具核对注册名，限制并发并记录耗时。调用端使用固定对象，LangChain 校验工具入参。外层等待超时不等于底层工作终止，槽位在底层调用结束后才归还。模型无法直接接收任意终端指令并执行。
 
@@ -141,7 +147,7 @@ flowchart LR
 
 - **只读**：诊断不执行任何修复动作；报告由 `utils/incident_models.py` 模型层强制校验（证据不足不许出根因、不许强凑）。
 - 同一检索引擎、不同场景配置：问答链用冻结阈值；诊断侧放开门（引用召回优先）。
-- 接口：`POST /api/v1/incidents/analyze` 等 v1 端点（见 docs/API.md）；UI 从日志/巡检页一键发起。
+- 接口：`POST /api/v1/incidents/analyze` 等 v1 端点（见 [接口手册](API.md)）；UI 从日志/巡检页一键发起。
 
 ## 5. 启动就绪机制（KB 状态机）
 
@@ -169,8 +175,12 @@ flowchart LR
 | SQLite | `data/oa_ops.db` | 对话历史、巡检批次、诊断报告与所属账号、会话及认证审计 |
 | Chroma | `data/chroma_db` | 知识库向量（语义切块，chunk_uid） |
 | BM25 索引 | 内存缓存（语料变更自动失效重建） | jieba 分词倒排 |
-| 知识图谱 | `data/knowledge_graph/` | NetworkX 图 + JSONL 持久化 |
+| 语义图谱 | `data/knowledge_graph/ops-v2.sqlite3` | 默认持久化实体、关系和原文证据，提交成功后更新内存图 |
 | 文件 | `data/uploads/` | 上传文档与报错截图 |
+
+表中列出默认路径。配置 `OA_DATA_DIR` 可调整数据根目录。设定客户、项目和环境后，`utils/config.py` 在启动时绑定部署标识，应用库、向量、图谱和上传目录按 `deployments/<摘要>/` 分开。不同部署仍需分别管理进程、端口与文件权限。
+
+默认语义模式在首次建库时读取旧 `nodes.jsonl` 和 `edges.jsonl`，运行期不回写。旧共现关系不参与语义路径推断。`knowledge_base.kg.semantic=false` 使用旧版存储，不能用它恢复新版关系。迁移步骤见[图谱使用与迁移](docs/运维语义图谱.md)。
 
 ## 8. 扩展点（开发者）
 

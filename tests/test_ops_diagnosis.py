@@ -1,12 +1,13 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+
 from agents.incident_agent import analyze_incident
 from agents.incident_rules import CAUSE_CATALOG
 from knowledge_graph.builder import Builder
 from knowledge_graph.extractor import Extractor
-from knowledge_graph.store import Store
 from knowledge_graph.schema import CAUSE_TERMS
+from knowledge_graph.store import Store
 
 
 def build(path):

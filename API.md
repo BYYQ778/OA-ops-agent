@@ -1,6 +1,6 @@
 # 接口手册
 
-适用于 2026-12-14 工作树。默认本机地址为 `http://127.0.0.1:7860`。当前应用的 OpenAPI 声明了 66 个 API 操作和两个页面。下表由 `create_app(False).openapi()` 的方法与路径交叉核对中间件生成。交互式参数表见运行实例的 `/docs`，JSON 定义在 `/openapi.json`。示例与流式格式另见 [扩展文档](docs/API.md)。
+适用于 2026-12-25 本地源码（声明版本 3.0.1）。默认本机地址为 `http://127.0.0.1:7860`。当前应用的 OpenAPI 声明了 66 个 API 操作和两个页面。下表由 `create_app(False).openapi()` 的方法与路径交叉核对中间件生成。交互式参数表见运行实例的 `/docs`，JSON 定义在 `/openapi.json`。示例与流式格式另见 [扩展文档](docs/API.md)。
 
 ## 连接与错误处理
 
@@ -28,7 +28,7 @@
 
 ### 事件流
 
-`GET /api/dashboard/stream` 可用 EventSource 订阅，断线后以最新快照恢复。`POST /api/kb/chat/stream` 用 fetch 读取 `text/event-stream`，按空行分帧，解析 `data:` 后的 JSON。增量字段为 `delta`，收到 `done=true` 和 `conversation_id` 才算正常完成。`error` 或提前断开视为失败，避免自动重放。停止接收不会强制杀死底层模型请求。
+`GET /api/dashboard/stream` 可用 EventSource 订阅，断线后以最新快照恢复。`POST /api/kb/chat/stream` 用 fetch 读取 `text/event-stream`，按空行分帧，解析 `data:` 后的 JSON。流式请求可另传布尔表单字段 `progress`，默认 `false`。设为 `true` 时可收到 `stage` 事件（`retrieve`、`router`、`graph`、`answer`）。阶段可能重复或省略，不能将其拼入回答正文或对话历史。正文增量字段为 `delta`，收到 `done=true` 和 `conversation_id` 才算正常完成。`error` 或提前断开视为失败，避免自动重放。停止接收不会强制杀死底层模型请求。
 
 ### 知识库删除与清空
 
@@ -112,6 +112,8 @@
 |GET|`/api/commands`|viewer|
 
 ### 运维语义图谱
+
+查询使用当前进程选定的部署。客户端不能通过请求临时切换客户或项目。部署配置与旧库迁移见[运维语义图谱](docs/运维语义图谱.md)。
 
 沿用四个 viewer 接口和表单请求。搜索支持空关键词和实体类型，最多 30 条。
 `/api/kg/explore` 接收 node_id、depth、mode、relation、minimum、offset。语义库深度最多 3 跳，单次最多 100 个节点和 200 条边。node_id 为 * 时按 offset 每页读取 60 条关系。

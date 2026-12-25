@@ -9,9 +9,11 @@
 [![Quality](https://github.com/BYYQ778/OA-ops-agent/actions/workflows/quality.yml/badge.svg)](https://github.com/BYYQ778/OA-ops-agent/actions/workflows/quality.yml)
 [![Release](https://img.shields.io/github/v/release/BYYQ778/OA-ops-agent?label=release)](https://github.com/BYYQ778/OA-ops-agent/releases)
 
-**2026-12-15 · 主分支更新**　Windows 桌面版新增本地服务窗口，支持独立 Edge 配置。巡检失败会明确显示错误，诊断报告和对话按账号隔离。以下新功能基于 v3.0.1 之后的源码，历史发行包不包含本轮更新。
+**2026-12-25 · 源码更新**　新增运维语义图谱、按部署分库、首轮定义题快速回答和流式进度。图谱会检查原文中对因果关系的否定，Docker 核心镜像和完整镜像均包含图谱模块。应用版本仍为 v3.0.1，历史安装包不包含这些更新。
 
-[工作总结与实测结果](docs/reports/2026-12-15-desktop-acceptance.md) · [部署与回退](DEPLOYMENT.md) · [安全边界](SECURITY.md) · [接口表](API.md)
+[图谱使用与迁移](docs/运维语义图谱.md) · [图谱验收记录](docs/语义图谱验收报告.md) · [变更历史](CHANGELOG.md)
+
+[12 月 25 日整理与验收](docs/reports/2026-12-25-maintenance.md) · [部署与回退](DEPLOYMENT.md) · [安全边界](SECURITY.md) · [接口表](API.md)
 
 ![演示：导入运维文档 → 带引用问答 → 一键根因诊断](docs/assets/demo.gif)
 
@@ -33,6 +35,7 @@
 |---|---|
 | 🧠 **智能根因诊断** | 日志/巡检/告警 → 标准化事件 → 知识库互证 → 根因 + 置信度 + 证据链 + 处置建议；日志/巡检页「一键根因分析」 |
 | 📚 **RAG 2.0 知识库问答** | BM25 + Dense 混合检索 → RRF 融合 → 分层证据门 → 带引用回答（精确到《文档》·章节·chunk）；无证据明确拒答；Agentic RAG 多步推理 |
+| **运维语义图谱** | 按实体和关系查询依赖、潜在原因与处理措施，回到原文核对证据。历史共现只供浏览 |
 | 🔍 **实时监控仪表盘** | 六项本机检查卡片、Chart.js 趋势图、告警和巡检动态。通过 SSE 接收新采样，断流时转为轮询 |
 | 🩺 **巡检监控** | 本机端口、服务、CPU、磁盘和内存检测，支持 local、ssh、auto 及显式 simulated，定时调度 + 历史查询 + AI 报告 |
 | 📋 **日志分析** | 14 类常见故障正则规则（502/503/OOM/磁盘满/Oracle 表空间/SQLServer 事务日志满等）纯确定性分析（不依赖 LLM）；支持上传报错截图 OCR 识别 |
@@ -69,7 +72,7 @@ flowchart LR
 
 ## 历史发布版评测
 
-以下数据与演示来自原发布版，见 `docs/reports/`。当前工作树的实测数值和局限见 [优化报告](OPTIMIZATION_REPORT.md)。
+以下数据与演示来自原发布版，见 `docs/reports/`。12 月 14 至 15 日的实测结果和局限见[历史优化报告](docs/archive/OPTIMIZATION_REPORT.md)。
 
 ### RAG 2.0 vs 旧版（128 条标注评测集 · 同一语料 / 同一硬件 / 同一嵌入模型）
 
@@ -126,10 +129,10 @@ LLM 端到端子集（30 题真实 Agent 跑）：系统级无证据拒答率 **
 
 | 项 | 实测 |
 |---|---|
-| Windows 回归 | **1,004 项通过**，0 项跳过，1 条上游弃用警告。启动与打包专项 26 项已计入总数 |
-| 覆盖率 | **82%**，统计 `agents`、`ui` 和 `utils` 的语句和分支。桌面入口另有专项测试和实机验收 |
-| 工作台 | 在 1440 和 390 像素宽度下切换 8 个页面，未发现脚本异常或整页横向溢出 |
-| Windows 实机 | 源码快捷方式和绿色版均显示监控总览及实时连接。退出后本机端口释放 |
+| Windows 回归（12 月 25 日） | **1,162 项通过**，0 项跳过，1 条上游弃用警告。包含旧图谱因果复核及容器源码清单测试 |
+| 覆盖率（12 月 25 日） | **84%**，统计 `agents`、`knowledge_graph`、`ui` 和 `utils` 的语句和分支 |
+| 工作台（12 月 15 日） | 在 1440 和 390 像素宽度下切换 8 个页面，未发现脚本异常或整页横向溢出 |
+| Windows 实机（12 月 15 日） | 源码快捷方式和绿色版均显示监控总览及实时连接。退出后本机端口释放 |
 | 持续集成 | [查看当前提交的代码检查和容器测试](https://github.com/BYYQ778/OA-ops-agent/actions/workflows/quality.yml) |
 
 ## 快速开始
@@ -143,13 +146,15 @@ LLM 端到端子集（30 题真实 Agent 跑）：系统级无证据拒答率 **
 - 双击 `OA运维Agent.exe`，无需另装 Python。新版默认调用系统浏览器，使用 OA 专用 Edge 可运行 `.\OA运维Agent.exe --isolated-edge`。
 - 嵌入与 OCR 取决于随包模型和后端。生成式问答还需要配置模型服务。
 - 保留 exe、`app/` 和 `_internal/` 的完整目录。当前源码构建推荐使用 `scripts\打包绿色版.bat /isolated`。
-- 数据（知识库/对话/巡检/日志）在 exe 同目录 `data/`，含运行数据或密钥的目录不得直接外发
+- 数据默认保存在 exe 同目录 `data/`，自定义目录和分库见[部署手册](DEPLOYMENT.md)，含运行数据或密钥的目录不得直接外发
 
 ### 方式二：Windows 一键启动（源码）
 
-双击项目根目录 `scripts/启动.bat`（自动检查环境 → 检测/安装 Ollama → 拉取 qwen3:8b → 装依赖 → 启动浏览器）。
+准备好 Python 3.11–3.13、Tk 和项目依赖后，双击 `scripts/启动.bat` 打开本地服务窗口与默认浏览器。需要控制台时使用 `scripts/run_full.bat`，随后访问 `http://127.0.0.1:7860`。脚本优先选择 `env_new`，其次使用 `.venv`，最后尝试 PATH 中的 Python。
 
-或手动三步：
+启动时不自动安装依赖或拉取模型，也不会强行停止占用端口的进程。使用本地问答前请安装 Ollama，按需运行 `scripts/setup_ollama.bat` 下载默认模型，并准备嵌入权重。参见[离线部署步骤](docs/Ollama离线部署指南.md)。
+
+也可以手动准备环境并启动 Web 服务。
 
 ```bash
 git clone https://github.com/BYYQ778/OA-ops-agent.git
@@ -242,6 +247,12 @@ knowledge_base:
     strategy: semantic          # 标题/段落/页级语义切块（fixed 为旧固定字符切块）
   agentic_rag:
     enabled: true               # LangGraph ReAct 多步推理
+    fast_definitions: true      # 首轮定义题命中高排名原文后可跳过规划
+    max_reasoning_steps: 5
+  kg:
+    enabled: true
+    semantic: true              # 语义图谱，持久化到 ops-v2.sqlite3
+    graph_search: true          # 只有原文证据通过门槛才参与辅助排序
 ```
 
 ### LLM 后端
@@ -262,12 +273,13 @@ llm:
 | `OA_LOG_FORMAT` | 日志格式：`text` / `json`（JSON Lines，含 request-id） | `text` |
 | `OA_TRACING` | 启用 OpenTelemetry 追踪（需 `pip install opentelemetry-sdk`，未装自动降级） | 关闭 |
 | `OA_CONFIG_READONLY` | 拒绝通过 Web 保存模型配置 | 容器为 1 |
+| `OA_CUSTOMER` / `OA_PROJECT` / `OA_ENVIRONMENT` | 三项同填或同空，修改后重启。新范围首次打开是独立空库 | 默认留空 |
 | `OA_PUBLIC_ORIGIN` | 反向代理对外的唯一完整来源，含协议和非默认端口 | 未设置时按请求来源校验 |
 | `OA_AUTH_BYPASS_LOOPBACK` | 回环直通，共享环境设为 0 | 桌面为 1，容器为 0 |
 | `OA_SSH_PASSWORD` | SSH 巡检密码 | — |
 | `OA_EMAIL_USER` / `OA_EMAIL_PASSWORD` | 告警邮箱 / SMTP 授权码 | — |
 
-> 密钥通过部署环境或受保护的 `.env` 提供；`config.yaml` 只允许 `${VAR:}` 占位引用，仓库内不含任何明文密钥。
+> 密钥通过部署环境或受保护的 `.env` 提供；`config.yaml` 只允许 `${VAR:}` 占位引用，分发前复核配置和模型来源。
 
 ## 目录结构（关键部分）
 
@@ -292,6 +304,7 @@ oa-ops-agent/
 │   ├── incident_models.py     #   事件/证据/诊断报告数据模型
 │   ├── metrics.py             #   Prometheus 指标原语
 │   └── ...                    #   配置/数据库/调度/解析/OCR/知识图谱
+├── knowledge_graph/           # 语义抽取、关系校验、SQLite 存储与路径检索
 ├── ui/
 │   ├── server.py              # FastAPI 主服务
 │   ├── routers/               # 系统、认证和故障诊断路由
@@ -311,7 +324,7 @@ oa-ops-agent/
 | LangChain / LangGraph | Agent 编排、Agentic RAG 多步推理 |
 | Chroma + BM25(jieba) | 向量 + 关键词混合检索（RRF 融合） |
 | sentence-transformers | 文档嵌入（paraphrase-multilingual-MiniLM-L12-v2） |
-| NetworkX | 知识图谱（实体关系可视化） |
+| NetworkX + SQLite | 图谱查询、证据定位与持久化 |
 | SQLite | 数据持久化（会话/巡检/诊断/审计） |
 | Ollama / DeepSeek | LLM 双轨（本地离线优先 / 云端可选） |
 | Tkinter + PyInstaller | 本地服务管理和绿色版分发，可选 PyWebView 兼容模式 |
@@ -326,7 +339,7 @@ A: 本机规则分析无需密钥。默认问答后端是 Ollama，需要准备�
 A: 不依赖 LLM。候选根因来自**规则信号 + 知识库引用**的确定性管线，报告强制携带证据链（≥2 条），证据不足时明确标注「不确定」；且只读——不会自动执行任何修复命令。
 
 **Q: 登录认证怎么工作？部署到局域网/公网要注意什么？**
-A: 单人本机默认在来源和 Host 均为回环、且没有会话令牌时直通。共享部署关闭回环直通。远端访问受保护功能必须登录（`.env` 的 `OA_AUTH_PASSWORD`，或 `config.yaml` 的 `auth.users` 配置多用户 + `admin/viewer` 角色，密码哈希用 `python scripts/hash_password.py` 生成）。绑定 `0.0.0.0` 等非回环地址时未设置非默认密码会**拒绝启动**（启动安全门禁）。HTTPS 部署把 `auth.cookie_secure` 设为 `true`。细节见 [docs/SECURITY.md](docs/SECURITY.md)。
+A: 单人本机默认在来源和 Host 均为回环、且没有会话令牌时直通。共享部署关闭回环直通。远端访问受保护功能必须登录（`.env` 的 `OA_AUTH_PASSWORD`，或 `config.yaml` 的 `auth.users` 配置多用户 + `admin/viewer` 角色，密码哈希用 `python scripts/hash_password.py` 生成）。绑定 `0.0.0.0` 等非回环地址时未设置非默认密码会**拒绝启动**（启动安全门禁）。HTTPS 部署把 `auth.cookie_secure` 设为 `true`。细节见[安全边界与操作授权](SECURITY.md)。
 
 **Q: 启动后页面空白或加载慢？**
 A: 先看小窗是否仍在加载知识库。若显示运行中，点击“打开工作台”或在浏览器中输入窗口显示的地址。看到“监控总览”和“SSE 已连接”后，再检查知识库状态。加载中、知识库不可用和浏览器未打开的处理方法见[部署指南](DEPLOYMENT.md#windows-desktop)。
@@ -343,11 +356,11 @@ A: 可以。安装 Python 3.11 至 3.13，按需安装 Ollama；巡检用 `ssh` 
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构与数据流（三形态 / 双进程 / RAG 链 / RCA 管线 / 观测与安全） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本和未发布变更 |
-| [本次工作总结](docs/reports/2026-12-15-desktop-acceptance.md) | 桌面启动修复、工作台更新、验证结果及限制 |
-| [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md) | 优先级、阶段记录与待办 |
-| [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md) | 本次质量数据、已知限制与待验收项 |
-| [docs/API.md](docs/API.md) | API 端点说明与示例 |
-| [docs/SECURITY.md](docs/SECURITY.md) | 安全设计（认证/RBAC/密钥隔离/防注入/部署基线） |
+| [12 月 15 日桌面验收](docs/reports/2026-12-15-desktop-acceptance.md) | 桌面启动修复、工作台更新、验证结果及限制 |
+| [接口手册](API.md) · [调用示例](docs/API.md) | 路由、权限、请求和响应 |
+| [安全规范](SECURITY.md) · [部署手册](DEPLOYMENT.md) | 账号、操作授权、升级与恢复 |
+| [图谱操作与迁移](docs/运维语义图谱.md) · [验收报告](docs/语义图谱验收报告.md) | 部署范围、实体查询和迁移验证 |
+| [历史档案](docs/archive/README.md) | 历次开发计划、优化报告和旧版接口、安全记录 |
 | [docs/reports/rag-eval-report.md](docs/reports/rag-eval-report.md) | RAG 评测报告（新旧对比 + 阈值校准） |
 | [docs/reports/incident-rca-report.md](docs/reports/incident-rca-report.md) | 根因诊断评测报告（35 案例） |
 | [docs/reports/week5-security-observability-report.md](docs/reports/week5-security-observability-report.md) | 可观测性与安全实测报告 |

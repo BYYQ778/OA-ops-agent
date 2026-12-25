@@ -634,11 +634,17 @@ def test_repeated_batch_items_share_one_query(client, fake_kb) -> None:
 
 def test_semantic_graph_bounds_and_evidence(client,monkeypatch,tmp_path):
     from types import SimpleNamespace
-    from knowledge_graph.store import Store
+
     from knowledge_graph.builder import Builder
     from knowledge_graph.extractor import Extractor
+    from knowledge_graph.store import Store
     store=Store(tmp_path)
-    docs=[SimpleNamespace(page_content=f"工单{i}系统依赖Redis。",metadata={"source":"test","chunk_index":i,"file_hash":"a"}) for i in range(130)]
+    docs = [
+        SimpleNamespace(
+            page_content=f"工单{i}系统依赖Redis。", metadata={"source": "test", "chunk_index": i, "file_hash": "a"}
+        )
+        for i in range(130)
+    ]
     Builder(store,Extractor()).build(docs)
     monkeypatch.setattr(server,"get_kb_agent",lambda:FakeKnowledgeBase(kg_store=store))
     resp=client.post("/api/kg/explore",data={"node_id":"*","mode":"topology","offset":60}).json()["subgraph"]

@@ -1,7 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """OA运维Agent 桌面版 PyInstaller 打包配置
-用法:  env_new\Scripts\python.exe -m PyInstaller oa_agent.spec --noconfirm --clean
-产物:  dist\OA运维Agent\OA运维Agent.exe（绿色版，免装 Python）
+通过 scripts/打包绿色版.bat /isolated 构建。仅嵌入本次核对过的前端资源。
 """
 import os
 from PyInstaller.utils.hooks import (
@@ -16,9 +15,10 @@ binaries = []
 hiddenimports = []
 
 # ---- 前端资源（冻结兜底副本）/ 默认配置 / 图标 ----
+assets = os.environ["OA_BUILD_ASSETS"]
 datas += [
-    ("ui/templates", "ui/templates"),
-    ("ui/static", "ui/static"),
+    (os.path.join(assets, "templates"), "ui/templates"),
+    (os.path.join(assets, "static"), "ui/static"),
     ("config.yaml", "."),
     ("oa_agent.ico", "."),
     (".env.example", "."),

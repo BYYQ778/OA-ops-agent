@@ -60,6 +60,7 @@ def test_child_import_uses_workspace_local_state(tmp_path: Path, monkeypatch) ->
 
 def test_bundle_check_requires_committed_vector_and_migrations(tmp_path: Path):
     import sqlite3
+
     from scripts.check_graph_bundle import verify_database
 
     (tmp_path / "runtime-tmp").mkdir()

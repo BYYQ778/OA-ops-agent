@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import time
 from http.cookies import SimpleCookie
+from typing import Literal
 from urllib.parse import quote, urlsplit
 
 from starlette.concurrency import run_in_threadpool
@@ -206,11 +207,11 @@ def is_public_path(path: str) -> bool:
     return path.startswith(_PUBLIC_PREFIXES)
 
 
-def required_role(method: str, path: str) -> str:
+def required_role(method: str, path: str) -> Literal["viewer", "admin"]:
     """路由所需最低角色：GET/HEAD/OPTIONS 与白名单 POST = viewer；其余 = admin。"""
     if method in ("GET", "HEAD", "OPTIONS"):
         return "viewer"
-    if path in _VIEWER_POSTS:
+    if method == "POST" and path in _VIEWER_POSTS:
         return "viewer"
     return "admin"
 

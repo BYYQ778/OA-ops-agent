@@ -51,6 +51,10 @@ CUES = {
     "AFFECTS": "影响|波及",
 }
 NEGATED = re.compile(
+    # Qualify the judgement, not the fault name ("配置错误导致启动失败" is affirmative).
+    r"(?:结论|判断|说法|推断|推论|观点|猜测|归因|认定)(?:是|为|仍然|仍|尚)?"
+    r"(?:错误|有误|不正确|不准确|不可靠|存疑|有待核实|缺乏(?:依据|证据)|证据不足|依据不足)|"
+    r"(?:缺乏|缺少)(?:充分的?)?(?:依据|证据)|(?:证据|依据)不足|尚存疑|仍存疑|"
     r"未获证实|未得到证实|判断有误|判断错误|结论错误|说法错误|不属实|事实不符|未经证实|未必|不能断定|"
     r"并未|从未|不一定|不成立|否定|是否|无证据|尚无|尚待|待确认|有待|不能证明|未确认|未证明|未必|"
     r"(?:不|未)(?:会|曾|直接|间接|实际|再|能|有)*(?:导致|造成|引发|引起|触发|致使|影响|出现|连接|依赖|部署|解决|恢复)|"
@@ -97,13 +101,17 @@ def config_facts(text):
 def supported(f: Fact, text: str) -> bool:
     if f.relation in {"HAS_PARAMETER", "CONFIGURED_BY"} and f.confidence == 0.95 and f in config_facts(text):
         return True
-    # Check the entire sentence, so quoting just the positive half of a denial cannot pass.
-    start = text.find(f.evidence)
-    if start < 0 or f.confidence < 0.75 or canonical(f.subject) == canonical(f.object):
+    if f.confidence < 0.75 or canonical(f.subject) == canonical(f.object) or f.evidence not in text:
         return False
-    context = re.split(r"[。！\n]", text[:start])[-1] + f.evidence
-    context += re.split(r"[。！\n]", text[start + len(f.evidence) :])[0] if not f.evidence.endswith("。") else ""
-    if NEGATED.search(normal(context)) or SECRET.search(context) or CONDITION.search(normal(context)):
+    # A quote may occur in both a denial and an independent affirmative sentence.
+    for match in re.finditer(r"[^。！\n]+[。！]?", text):
+        sentence = match.group()
+        if f.evidence not in sentence or SECRET.search(sentence):
+            continue
+        context = normal(sentence)
+        if not NEGATED.search(context) and not CONDITION.search(context):
+            break
+    else:
         return False
     quote = normal(f.evidence.rstrip("。"))
     if re.search(r"[。；;\n]", f.evidence.strip("。")):
